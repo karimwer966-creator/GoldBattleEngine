@@ -1,5 +1,5 @@
 #property copyright "GoldBattleEngine"
-#property version   "1.18"
+#property version   "1.19"
 
 #include "Core/Types.mqh"
 #include "Core/Performance.mqh"
@@ -14,6 +14,7 @@
 #include "Intelligence/BattleTracker.mqh"
 #include "Intelligence/ControlAnalyzer.mqh"
 #include "Intelligence/StoryEngine.mqh"
+#include "Intelligence/DecisionEngine.mqh"
 
 // سعة مصفوفة أحداث الشمعة الواحدة. الحد الأقصى النظري من المتتبّع:
 // 3 أحداث لكل مستوى (Attack/Defense + EVICTED + Break/Rejection) × (GBE_NTF*2) مستوى
@@ -64,6 +65,19 @@ input double             InpCtrlHysteresis  = 0.05;         // تهدئة الت
 // سعته = InpMaxBattles، وله بصمة وإصدار منطق مستقلان عن بصمة ملف الأحداث.
 input bool               InpStory          = true;         // تشغيل محرك القصة (يحتاج InpDetect=true)
 
+// ---- طبقة القرار (Decision) ----
+// ممنوع أن تخترع هذه الطبقة استراتيجية: الاتجاه يأتي من سياستين تحددهما أنت فقط.
+// الافتراضيان NO_SIGNAL = الطبقة لا تُنتج أي مرشّح إطلاقاً (لا شراء ولا بيع).
+// لا يوجد هنا أي حجم أو وقف أو هدف أو حد مخاطرة: هذه ليست مسؤولية هذه الطبقة.
+input bool               InpDecEnabled      = false;                    // تشغيل طبقة القرار (يحتاج InpStory=true)
+input ENUM_GBE_DEC_POLICY InpDecBrokenPolicy   = GBE_DEC_NO_SIGNAL;    // معنى المستوى المكسور (أنت تحدده)
+input ENUM_GBE_DEC_POLICY InpDecUnbrokenPolicy = GBE_DEC_NO_SIGNAL;    // معنى المستوى غير المكسور (أنت تحدده)
+input bool               InpDecRequireControl = false;                  // فيتو: لا مرشّح إلا بموافقة تصنيف السيطرة
+input int                InpDecMinStoryEvents = 1;                      // أقل عدد أحداث في القصة (الحد الرياضي = 1)
+input int                InpDecMaxCandidates  = 1;                      // 0 = كتم؛ نُبلّغ مرشّحاً واحداً لكل شمعة على الأكثر
+input int                InpDecCooldownBars   = 0;                      // 0 = بلا تهدئة (لا مسافة مخترعة)
+input bool               InpDecLogEveryBar    = false;                  // سطر تشخيصي لكل شمعة (سجل كبير)
+
 CDataManager              g_data;
 CRingBuffer<MarketEvent>  g_events;      // الذاكرة القصيرة (Hybrid)
 CEventStore               g_store;       // السجل التاريخي (Hybrid)
@@ -74,6 +88,7 @@ CLevelBook                g_book;
 CBattleTracker            g_battles;
 CControlAnalyzer          g_control;
 CStoryEngine              g_story;
+CDecisionEngine           g_decision;
 ControlParams             g_cp;          // مدخلات المحلّل (تُستعمل أيضاً في فحص Replay)
 CPerfProbe                g_probe_tick, g_probe_data, g_probe_bar;
 
@@ -85,9 +100,11 @@ bool   g_warm       = false;   // تم تمرير التاريخ المحمّل 
 bool   g_detect     = false;
 bool   g_ctrl_on    = false;
 bool   g_story_on   = false;
+bool   g_dec_on     = false;
 ulong  g_fp         = 0;       // بصمة التكوين (تحدد أي ملف أحداث نكمل)
 ulong  g_fp_ctrl    = 0;       // بصمة مدخلات المحلّل (لا تدخل في ملف الأحداث)
 ulong  g_fp_story   = 0;       // بصمة محرك القصة (لا تدخل في ملف الأحداث)
+ulong  g_fp_dec     = 0;       // بصمة طبقة القرار (لا تدخل في ملف الأحداث)
 long   g_bars_done  = 0;       // شموع M5 المعالجة بعد الـ warm-up
 long   g_store_fail = 0;
 long   g_store_start = 0;      // عدد سجلات الملف عند بدء هذه الجلسة (بداية Replay)
@@ -147,6 +164,83 @@ ulong StoryFingerprint()
    CFingerprint f;
    f.AddInt("story_ver", GBE_STORY_LOGIC_VERSION);
    f.AddInt("story_cap", InpMaxBattles);
+   return f.Value();
+}
+
+string DecPolicyName(const ENUM_GBE_DEC_POLICY p)
+{
+   if(p == GBE_DEC_BUY)  return "BUY";
+   if(p == GBE_DEC_SELL) return "SELL";
+   return "NO_SIGNAL";
+}
+
+string DecName(const ENUM_GBE_DECISION d)
+{
+   if(d == GBE_BUY)  return "BUY";
+   if(d == GBE_SELL) return "SELL";
+   return "WATCH";
+}
+
+string DecReasonName(const int r)
+{
+   switch(r)
+   {
+      case GBE_DEC_R_DISABLED:         return "DISABLED";
+      case GBE_DEC_R_NO_POLICY:        return "NO_POLICY";
+      case GBE_DEC_R_NO_STORY:         return "NO_STORY";
+      case GBE_DEC_R_STORY_TOO_YOUNG:  return "STORY_TOO_YOUNG";
+      case GBE_DEC_R_CONTROL_CONFLICT: return "CONTROL_CONFLICT";
+      case GBE_DEC_R_COOLDOWN:         return "COOLDOWN";
+      case GBE_DEC_R_CAPACITY:         return "CAPACITY";
+      case GBE_DEC_R_POLICY_BROKEN:    return "POLICY_BROKEN";
+      case GBE_DEC_R_POLICY_UNBROKEN:  return "POLICY_UNBROKEN";
+      default:                         return "NONE";
+   }
+}
+
+string KindName(const int k)
+{
+   if(k > 0) return "RES";
+   if(k < 0) return "SUP";
+   return "-";
+}
+
+// ملخّص الأدلة كقائمة معرّفات (يُبنى عند الطباعة فقط، لا في المسار الحي)
+string EvidenceStr(const DecisionResult &r)
+{
+   if(r.evidence_count <= 0) return "-";
+   string s = "";
+   for(int i = 0; i < r.evidence_count; i++)
+      s += (i > 0 ? "," : "") + IntegerToString((long)r.evidence[i]);
+   return s;
+}
+
+// مدخلات القرار في مكان واحد: OnInit وفحص الـ Replay يستعملان الشيء نفسه.
+void FillDecisionParams(DecisionParams &p)
+{
+   p.Reset();
+   p.enabled = InpDecEnabled;
+   p.broken_policy = InpDecBrokenPolicy;
+   p.unbroken_policy = InpDecUnbrokenPolicy;
+   p.require_control = InpDecRequireControl;
+   p.min_story_events = InpDecMinStoryEvents;
+   p.max_candidates = InpDecMaxCandidates;
+   p.cooldown_bars = InpDecCooldownBars;
+}
+
+// بصمة مستقلة لطبقة القرار: إصدارها + كل مدخلاتها. لا تدخل في بصمة ملف الأحداث
+// ولا في بصمة المحلّل: تغيير سياسة القرار لا يغيّر أي حدث مسجّل.
+ulong DecisionFingerprint()
+{
+   CFingerprint f;
+   f.AddInt("dec_ver", GBE_DECISION_LOGIC_VERSION);
+   f.AddInt("enabled", InpDecEnabled ? 1 : 0);
+   f.AddInt("broken_policy", (long)InpDecBrokenPolicy);
+   f.AddInt("unbroken_policy", (long)InpDecUnbrokenPolicy);
+   f.AddInt("require_control", InpDecRequireControl ? 1 : 0);
+   f.AddInt("min_events", InpDecMinStoryEvents);
+   f.AddInt("max_candidates", InpDecMaxCandidates);
+   f.AddInt("cooldown", InpDecCooldownBars);
    return f.Value();
 }
 
@@ -400,6 +494,116 @@ void ReplayStoryCheck()
                   read_fail);
 }
 
+// فحص إعادة الإنتاج لطبقة القرار: يعيد بناء المحلّل والقصة وطبقة القرار من سجلات هذه
+// الجلسة فقط ثم يقارن كل عدّاد وبصمة الحالة. عند الاختلاف تُطبع القيمتان: الحيـّة ثم
+// المُعاد إنتاجها، بلا أي هامش (كما في قرار L-15).
+// يُشترط InpControl=true: لو كان المحلّل مطفأً لكان دخله الحي صفرياً والمُعاد إنتاجه حقيقياً،
+// فالمقارنة تصبح بلا معنى — لذلك تُعلن تخطياً صريحاً بدل نتيجة زائفة.
+void ReplayDecisionCheck()
+{
+   if(!g_dec_on) return;
+   if(!InpLogEvents)
+   {
+      Print("[DECISION] replay from store: skipped (InpLogEvents=false)");
+      return;
+   }
+   if(g_store_fail > 0)
+   {
+      PrintFormat("[DECISION] replay from store: skipped (store failures=%I64d, the log is incomplete)", g_store_fail);
+      return;
+   }
+   if(!g_ctrl_on)
+   {
+      Print("[DECISION] replay from store: skipped (InpControl=false: the live input would differ)");
+      return;
+   }
+
+   StoryParams sp;
+   sp.Reset();
+   sp.capacity = InpMaxBattles;
+   CStoryEngine rs;
+   if(!rs.Init(sp))
+   {
+      Print("[DECISION] replay from store: skipped (cannot init replay story)");
+      return;
+   }
+   CControlAnalyzer rc;
+   if(!rc.Init(g_cp))
+   {
+      Print("[DECISION] replay from store: skipped (cannot init replay control)");
+      return;
+   }
+   DecisionParams dp;
+   FillDecisionParams(dp);
+   CDecisionEngine rd;
+   if(!rd.Init(dp))
+   {
+      Print("[DECISION] replay from store: skipped (cannot init replay decision)");
+      return;
+   }
+
+   g_store.Flush();
+   const long n = g_store.Count();
+   long read_fail = 0, bars = 0;
+   datetime pending = 0;
+   ControlResult cr;
+   cr.Reset();
+   const ulong t0 = GetMicrosecondCount();
+   for(long i = g_store_start; i < n; i++)
+   {
+      MarketEvent e;
+      e.Reset();
+      if(!g_store.Read(i, e)) { read_fail++; continue; }
+      if(e.type == GBE_EVT_NEW_BAR)
+      {
+         if(pending != 0)                     // الشمعة السابقة اكتملت: أغلقها بنفس ترتيب الحي
+         {
+            rc.OnBar(pending);
+            cr = rc.Result();
+            rd.OnBar(pending, rs, cr);
+            bars++;
+         }
+         pending = e.time;
+      }
+      else
+      {
+         if(IsControlEvent(e.type)) rc.OnEvent(e, (pending != 0) ? pending : e.time);
+         rs.OnEvent(e);
+      }
+   }
+   if(pending != 0)
+   {
+      rc.OnBar(pending);
+      cr = rc.Result();
+      rd.OnBar(pending, rs, cr);
+      bars++;
+   }
+   const ulong us = GetMicrosecondCount() - t0;
+
+   string diff = "";
+   if(read_fail > 0)                                 diff += " read_fail";
+   if(g_decision.Bars() != bars)                     diff += " bars";
+   if(g_bars_done != bars)                           diff += " live_bars_vs_done";
+   if(g_decision.Setups() != rd.Setups())            diff += " setups";
+   if(g_decision.Buys() != rd.Buys())                diff += " buy";
+   if(g_decision.Sells() != rd.Sells())              diff += " sell";
+   if(g_decision.Fp() != rd.Fp())                    diff += " fp";
+   for(int k = 0; k < GBE_DEC_REASONS; k++)
+      if(g_decision.ReasonCount(k) != rd.ReasonCount(k)) { diff += " reasons"; break; }
+
+   const DecisionResult dr = rd.Result();
+   if(diff == "")
+      PrintFormat("[DECISION] replay from store: MATCH | records=%I64d (from #%I64d) | bars=%I64d | setups=%I64d | buy=%I64d | sell=%I64d | last reason=%s | fp=%s | %.1f ms",
+                  n - g_store_start, g_store_start, bars, rd.Setups(), rd.Buys(), rd.Sells(),
+                  DecReasonName(dr.reason), GBE_Hex64(rd.Fp()), us / 1000.0);
+   else
+      PrintFormat("[DECISION] replay from store: MISMATCH |%s | live: bars=%I64d setups=%I64d buy=%I64d sell=%I64d fp=%s | replay: bars=%I64d setups=%I64d buy=%I64d sell=%I64d fp=%s | read_fail=%I64d",
+                  diff,
+                  g_decision.Bars(), g_decision.Setups(), g_decision.Buys(), g_decision.Sells(), GBE_Hex64(g_decision.Fp()),
+                  bars, rd.Setups(), rd.Buys(), rd.Sells(), GBE_Hex64(rd.Fp()),
+                  read_fail);
+}
+
 int OnInit()
 {
    if(StringFind(_Symbol, "XAU") != 0)
@@ -415,13 +619,13 @@ int OnInit()
       g_mode = GBE_EXEC_SIGNALS_ONLY;
    }
 
-   g_warm = false; g_detect = false; g_ctrl_on = false; g_story_on = false;
+   g_warm = false; g_detect = false; g_ctrl_on = false; g_story_on = false; g_dec_on = false;
    g_bars_done = 0; g_store_fail = 0; g_store_start = 0;
    g_n_attack = 0; g_n_defense = 0; g_n_break = 0; g_n_reject = 0;
    g_n_expired = 0; g_n_evicted = 0;
    g_w_created = 0; g_w_expired = 0; g_w_evicted = 0;
    g_ctrl_fed = 0; g_ctrl_flips = 0; g_ctrl_prev = GBE_CONTROL_CONTESTED;
-   g_fp_story = 0; g_story_fed = 0;
+   g_fp_story = 0; g_story_fed = 0; g_fp_dec = 0;
 
    if(!g_events.Init(512))                            return INIT_FAILED;
    if(!g_data.Init(_Symbol, InpM5Bars, InpHtfBars))   return INIT_FAILED;
@@ -504,6 +708,25 @@ int OnInit()
       g_story_on = true;
    }
 
+   // طبقة القرار: تقرأ Story + Control فقط. لا تغيّر أي حدث ولا تكتب في السجل.
+   if(InpDecEnabled)
+   {
+      if(!g_story_on)
+      {
+         Print("GoldBattleEngine: طبقة القرار تحتاج InpStory=true (مصدرها القصة)");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      DecisionParams dp;
+      FillDecisionParams(dp);
+      if(!g_decision.Init(dp))
+      {
+         Print("GoldBattleEngine: معاملات طبقة القرار غير صالحة. المطلوب: MinStoryEvents>=1 و MaxCandidates>=0 و CooldownBars>=0");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      g_fp_dec = DecisionFingerprint();
+      g_dec_on = true;
+   }
+
    // بصمة التكوين. عند إطفاء الكواشف تُمرَّر نوافذ وعتبات صفرية (لا يطابقها أي تكوين صالح).
    // مدخلات المحلّل ليست جزءاً منها عمداً: هي لا تغيّر الأحداث المسجّلة.
    {
@@ -553,7 +776,7 @@ int OnInit()
    g_probe_data.Init("DataUpdate", InpProfile);
    g_probe_bar.Init("NewBarPipeline", InpProfile);
 
-   PrintFormat("GoldBattleEngine v1.18 (phase 4) | mode=%d | %s | log=%s | profile=%s | detect=%s | config=%s",
+   PrintFormat("GoldBattleEngine v1.19 (phase 5) | mode=%d | %s | log=%s | profile=%s | detect=%s | config=%s",
                (int)g_mode, _Symbol, InpLogEvents ? "on" : "off", InpProfile ? "on" : "off",
                g_detect ? "on" : "off", GBE_Hex64(g_fp));
    if(g_ctrl_on)
@@ -562,6 +785,11 @@ int OnInit()
    if(g_story_on)
       PrintFormat("[STORY] enabled | story v=%d | capacity=%d | story config=%s | end classes are counts only (no interpretation)",
                   GBE_STORY_LOGIC_VERSION, InpMaxBattles, GBE_Hex64(g_fp_story));
+   if(g_dec_on)
+      PrintFormat("[DECISION] enabled | decision v=%d | broken_policy=%s | unbroken_policy=%s | control=%s | min_events=%d | max_candidates=%d | cooldown=%d bars | dec config=%s",
+                  GBE_DECISION_LOGIC_VERSION, DecPolicyName(InpDecBrokenPolicy), DecPolicyName(InpDecUnbrokenPolicy),
+                  InpDecRequireControl ? "veto(AGREE)" : "ignored", InpDecMinStoryEvents, InpDecMaxCandidates,
+                  InpDecCooldownBars, GBE_Hex64(g_fp_dec));
    return INIT_SUCCEEDED;
 }
 
@@ -588,6 +816,7 @@ void OnTick()
          MqlRates r;
          if(m5 == NULL || !m5.Bar(s, r)) continue;
 
+         ControlResult cr_dec;
          MarketEvent e;
          e.Reset();
          e.id = g_ids.Next(); e.time = r.time; e.tf = PERIOD_M5;
@@ -612,11 +841,26 @@ void OnTick()
             if(cs != g_ctrl_prev) { g_ctrl_flips++; g_ctrl_prev = cs; }
          }
 
+         // Decision: بعد أحداث الشمعة وبعد OnBar للمحلّل، مرة واحدة لكل شمعة.
+         // يقرأ نتيجتي Story وControl فقط، ولا يكتب في السجل ولا يسحب معرّفات.
+         if(g_dec_on)
+         {
+            cr_dec = g_control.Result();
+            g_decision.OnBar(r.time, g_story, cr_dec);
+            if(InpDecLogEveryBar)
+            {
+               const DecisionResult dr = g_decision.Result();
+               PrintFormat("[DECISION] bar=%s dir=%s reason=%s setups=%I64d",
+                           TimeToString(dr.bar_time, TIME_DATE|TIME_MINUTES), DecName(dr.decision),
+                           DecReasonName(dr.reason), g_decision.Setups());
+            }
+         }
+
          g_atr.Update(r.high, r.low, r.close);
          g_sm.Process(e);               // لا تُغذّى بأحداث المعركة قبل معايرة القواعد
          g_sm.OnBarClose(r.time);
          g_bars_done++;
-         // المراحل التالية: Setup → Risk → Execute
+         // المراحل التالية: Risk → Execute
       }
       g_probe_bar.End();
    }
@@ -676,6 +920,17 @@ void OnDeinit(const int reason)
                   (sr.opened == (long)sr.ended + (long)sr.active) ? "OK" : "FAIL",
                   GBE_Hex64(sr.fp));
       ReplayStoryCheck();
+   }
+   if(g_dec_on)
+   {
+      const DecisionResult dr = g_decision.Result();
+      // المرشّح قيمة في الذاكرة وسطر في السجل فقط: لا أمر، لا حجم، لا وقف، لا هدف.
+      PrintFormat("[DECISION] bars=%I64d | setups=%I64d | buy=%I64d | sell=%I64d | last=bar:%s tf:%s kind:%s price:%.3f dir:%s reason:%s | evidence=%s | fp=%s",
+                  g_decision.Bars(), g_decision.Setups(), g_decision.Buys(), g_decision.Sells(),
+                  (dr.bar_time != 0) ? TimeToString(dr.bar_time, TIME_DATE|TIME_MINUTES) : "-",
+                  EnumToString(dr.tf), KindName(dr.kind), dr.price, DecName(dr.decision),
+                  DecReasonName(dr.reason), EvidenceStr(dr), GBE_Hex64(g_decision.Fp()));
+      ReplayDecisionCheck();
    }
    g_store.Close();
 }
