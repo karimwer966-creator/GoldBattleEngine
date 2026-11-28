@@ -102,6 +102,13 @@ input bool               InpRiskLogEveryBar     = false;   // سطر تشخيص�
 
 // ---- طبقة التنفيذ (Execution) ----
 // لا إرسال حقيقي في هذه النسخة: القفل مطفأ افتراضياً و InpExecAllowRealSend=false.
+// إشارة اختبار السباكة فقط (ليست استراتيجية ولا تدخل محرّك القرار).
+enum ENUM_GBE_TESTSIG
+{
+   GBE_TESTSIG_OFF       = 0,
+   GBE_TESTSIG_ALTERNATE = 1
+};
+
 input bool               InpExecEnabled         = false;   // تشغيل التنفيذ (يحتاج InpRiskEnabled)
 input int                InpExecMaxOpen         = 0;       // أقصى ما تفتحه البوابة (0 = غير مهيّأ ⇒ رفض)
 input int                InpExecTimeoutBars     = 0;       // مهلة العملية بالشموع (0 = غير مهيّأ ⇒ رفض)
@@ -114,6 +121,11 @@ input ulong              InpExecMagic           = 0;       // معرّف الط�
 input bool               InpExecLogEveryBar     = false;   // سطر تشخيصي لكل شمعة
 input bool               InpExecPersistState    = false;   // حفظ/تحميل أرضية إعادة التشغيل (ملف صغير)
 input string             InpExecStateFile       = "GBE_exec_state.bin";  // اسم الملف في MQL5/Files
+input int                InpExecDeviationPts    = 0;       // انحراف السعر المسموح (نقاط) — قرارك أنت
+input int                InpExecFilling         = 0;       // طريقة التنفيذ: 0=auto 1=FOK 2=IOC 3=RETURN
+input group "===== إشارة اختبار السباكة (ليست استراتيجية) ====="
+input ENUM_GBE_TESTSIG   InpTestSignal          = GBE_TESTSIG_OFF;   // OFF = لا شيء يُصطنع
+input bool               InpTestSignalAck       = false;   // تأكيد صريح مطلوب لتشغيلها
 
 CDataManager              g_data;
 CRingBuffer<MarketEvent>  g_events;      // الذاكرة القصيرة (Hybrid)
@@ -710,6 +722,7 @@ string ExecReasonName(const int r)
       case GBE_EXEC_R_SYMBOL_TRADE_DISABLED:   return "SYMBOL_TRADE_DISABLED";
       case GBE_EXEC_R_UNKNOWN_OUTCOME:         return "UNKNOWN_OUTCOME";
       case GBE_EXEC_R_IDENTITY_REPLAY:         return "IDENTITY_REPLAY";
+      case GBE_EXEC_R_PREFLIGHT_FAILED:        return "PREFLIGHT_FAILED";
    }
    return "?";
 }
@@ -830,13 +843,34 @@ void FillRiskRequest(const DecisionResult &d, RiskRequest &q)
 
 
 // شمعة واحدة في الإعادة: نفس ترتيب الحي تماماً.
-void ReplayRiskExecBar(const datetime t, CStoryEngine &rs, CControlAnalyzer &rc, CDecisionEngine &rd,
-                       CRiskManager &rk, CTradeExecutor &re, CDryRunGateway &gw)
+// إشارة اختبار السباكة: اتجاه بالتناوب حسب تكافؤ وقت الشمعة (حتمي وقابل للإعادة).
+// لا تُصطنع إن أصدر محرّك القرار قراراً حقيقياً، ولا تعمل إلا بمفتاحين صريحين.
+bool ApplyTestSignal(DecisionResult &d, const datetime t, const double close)
+{
+   if(InpTestSignal == GBE_TESTSIG_OFF) return false;
+   if(d.decision == GBE_BUY || d.decision == GBE_SELL) return false;
+   const long k = (long)(t / 300);
+   d.Reset();
+   d.has_setup     = true;
+   d.decision      = (((k % 2) == 0) ? GBE_BUY : GBE_SELL);
+   d.tf            = PERIOD_M5;
+   d.kind          = GBE_LEVEL_RESISTANCE;
+   d.price         = close;
+   d.bar_time      = t;
+   d.reason        = GBE_DEC_R_NONE;
+   d.control       = GBE_CONTROL_CONTESTED;
+   d.control_score = 0.0;
+   return true;
+}
+
+void ReplayRiskExecBar(const datetime t, const double close, CStoryEngine &rs, CControlAnalyzer &rc,
+                       CDecisionEngine &rd, CRiskManager &rk, CTradeExecutor &re, CDryRunGateway &gw)
 {
    rc.OnBar(t);
    ControlResult cr = rc.Result();
    rd.OnBar(t, rs, cr);
    DecisionResult dr = rd.Result();
+   ApplyTestSignal(dr, t, close);
    RiskRequest rq;
    FillRiskRequest(dr, rq);
    rk.Evaluate(rq, g_spec, g_acct);
@@ -895,6 +929,7 @@ void ReplayRiskExecCheck()
    const long n = g_store.Count();
    long read_fail = 0, bars = 0;
    datetime pending = 0;
+   double   pending_close = 0.0;
    const ulong t0 = GetMicrosecondCount();
    for(long i = g_store_start; i < n; i++)
    {
@@ -905,10 +940,11 @@ void ReplayRiskExecCheck()
       {
          if(pending != 0)
          {
-            ReplayRiskExecBar(pending, rs, rc, rd, rk, re, gw);
+            ReplayRiskExecBar(pending, pending_close, rs, rc, rd, rk, re, gw);
             bars++;
          }
          pending = e.time;
+         pending_close = e.price;
       }
       else
       {
@@ -918,7 +954,7 @@ void ReplayRiskExecCheck()
    }
    if(pending != 0)
    {
-      ReplayRiskExecBar(pending, rs, rc, rd, rk, re, gw);
+      ReplayRiskExecBar(pending, pending_close, rs, rc, rd, rk, re, gw);
       bars++;
    }
    const ulong us = GetMicrosecondCount() - t0;
@@ -980,6 +1016,19 @@ int OnInit()
       Print("GoldBattleEngine: XAUUSD only. Current symbol: ", _Symbol);
       return INIT_FAILED;
    }
+
+   if(InpTestSignal != GBE_TESTSIG_OFF && !InpTestSignalAck)
+   {
+      Print("GoldBattleEngine: إشارة اختبار السباكة مطلوبة بلا تأكيد. ضع InpTestSignalAck=true إن كنت متأكداً.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpTestSignal != GBE_TESTSIG_OFF && (!InpDecEnabled || !InpRiskEnabled))
+   {
+      Print("GoldBattleEngine: إشارة اختبار السباكة تحتاج InpDecEnabled=true و InpRiskEnabled=true (وإلا لا معنى لها).");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpTestSignal != GBE_TESTSIG_OFF)
+      Print("[TEST] signal mode is ON | candidates are synthetic (alternating direction) | this is a wiring self-test, NOT a strategy");
 
    g_mode = InpExecMode;
    if(g_mode == GBE_EXEC_AUTO)
@@ -1137,8 +1186,22 @@ int OnInit()
          Print("GoldBattleEngine: طبقة التنفيذ تحتاج InpRiskEnabled=true");
          return INIT_PARAMETERS_INCORRECT;
       }
-      g_exec_real = (InpExecReleaseLock && InpExecAllowRealSend);
+      // الإرسال الحقيقي يحتاج ثلاثة أشياء معاً: وضع AUTO + قفل الإفراج + إذن الإرسال.
+      // غياب أي واحد منها يعني بوابة جافة، ويُطبع ذلك صريحاً.
+      g_exec_real = (InpExecMode == GBE_EXEC_AUTO) && InpExecReleaseLock && InpExecAllowRealSend;
       g_gw_real.Config(InpExecReleaseLock, InpExecAllowRealSend, InpExecDemoOnly, _Symbol, InpExecMagic);
+      g_gw_real.SetOrderOptions(InpExecDeviationPts, InpExecFilling);
+      if(InpExecReleaseLock || InpExecAllowRealSend)
+      {
+         string pf_detail = "";
+         const int pf = g_gw_real.Preflight(pf_detail);
+         if(pf == GBE_EXEC_R_OK)
+            PrintFormat("[EXEC] real gateway preflight: OK | account=%s | demo_only=%s | magic=%I64u | deviation=%d pts | filling=%d | a send would be allowed",
+                        AccountInfoString(ACCOUNT_COMPANY), InpExecDemoOnly ? "ON" : "off",
+                        InpExecMagic, InpExecDeviationPts, InpExecFilling);
+         else
+            PrintFormat("[EXEC] real gateway preflight: refused=%s | %s", ExecReasonName(pf), pf_detail);
+      }
       FillExecParams(g_xp);
       g_xp.gateway = g_exec_real ? GBE_GW_REAL : GBE_GW_DRYRUN;
       if(!g_exec.Init(g_xp))
@@ -1314,6 +1377,9 @@ void OnTick()
             cr_dec = g_control.Result();
             g_decision.OnBar(r.time, g_story, cr_dec);
             dr_dec = g_decision.Result();
+            if(ApplyTestSignal(dr_dec, r.time, r.close) && InpRiskLogEveryBar)
+               PrintFormat("[TEST] bar=%s synthetic candidate dir=%s price=%.3f (wiring self-test, not a strategy)",
+                           TimeToString(r.time, TIME_DATE|TIME_MINUTES), DecName(dr_dec.decision), dr_dec.price);
             if(InpDecLogEveryBar)
             {
                PrintFormat("[DECISION] bar=%s dir=%s reason=%s setups=%I64d",
