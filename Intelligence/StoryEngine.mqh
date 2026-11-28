@@ -261,7 +261,7 @@ private:
       else        { if(b.broken) m_eb++; else m_eu++; }
       PushRing(b, t, evicted);
       MixEvent((int)(evicted ? GBE_EVT_BATTLE_EVICTED : GBE_EVT_BATTLE_EXPIRED), tfi, b.kind);
-      MixU((ulong)(uint)b.broken);
+      MixU(b.broken ? (ulong)1 : (ulong)0);   // no bool -> integer cast
    }
 
    void HandleEnd(const MarketEvent &e, const int tfi)
