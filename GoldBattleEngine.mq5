@@ -1,5 +1,5 @@
 #property copyright "GoldBattleEngine"
-#property version   "1.17"
+#property version   "1.18"
 
 #include "Core/Types.mqh"
 #include "Core/Performance.mqh"
@@ -13,6 +13,7 @@
 #include "Intelligence/LevelSync.mqh"
 #include "Intelligence/BattleTracker.mqh"
 #include "Intelligence/ControlAnalyzer.mqh"
+#include "Intelligence/StoryEngine.mqh"
 
 // سعة مصفوفة أحداث الشمعة الواحدة. الحد الأقصى النظري من المتتبّع:
 // 3 أحداث لكل مستوى (Attack/Defense + EVICTED + Break/Rejection) × (GBE_NTF*2) مستوى
@@ -58,6 +59,11 @@ input double             InpCtrlWM5         = 1.0;          // وزن إطار M
 input double             InpCtrlThreshold   = 0.20;         // عتبة التنازع (placeholder غير معايَر)
 input double             InpCtrlHysteresis  = 0.05;         // تهدئة التذبذب (placeholder غير معايَر)
 
+// ---- محرك القصة (Story Engine) ----
+// لا عتبات ولا أوزان في هذه الطبقة: لا شيء قابل للمعايرة هنا.
+// سعته = InpMaxBattles، وله بصمة وإصدار منطق مستقلان عن بصمة ملف الأحداث.
+input bool               InpStory          = true;         // تشغيل محرك القصة (يحتاج InpDetect=true)
+
 CDataManager              g_data;
 CRingBuffer<MarketEvent>  g_events;      // الذاكرة القصيرة (Hybrid)
 CEventStore               g_store;       // السجل التاريخي (Hybrid)
@@ -67,6 +73,7 @@ CMarketStateMachine       g_sm;
 CLevelBook                g_book;
 CBattleTracker            g_battles;
 CControlAnalyzer          g_control;
+CStoryEngine              g_story;
 ControlParams             g_cp;          // مدخلات المحلّل (تُستعمل أيضاً في فحص Replay)
 CPerfProbe                g_probe_tick, g_probe_data, g_probe_bar;
 
@@ -77,8 +84,10 @@ ENUM_GBE_EXEC_MODE        g_mode = GBE_EXEC_DISABLED;
 bool   g_warm       = false;   // تم تمرير التاريخ المحمّل على الوحدات التراكمية
 bool   g_detect     = false;
 bool   g_ctrl_on    = false;
+bool   g_story_on   = false;
 ulong  g_fp         = 0;       // بصمة التكوين (تحدد أي ملف أحداث نكمل)
 ulong  g_fp_ctrl    = 0;       // بصمة مدخلات المحلّل (لا تدخل في ملف الأحداث)
+ulong  g_fp_story   = 0;       // بصمة محرك القصة (لا تدخل في ملف الأحداث)
 long   g_bars_done  = 0;       // شموع M5 المعالجة بعد الـ warm-up
 long   g_store_fail = 0;
 long   g_store_start = 0;      // عدد سجلات الملف عند بدء هذه الجلسة (بداية Replay)
@@ -93,6 +102,7 @@ long   g_w_expired  = 0;
 long   g_w_evicted  = 0;
 long   g_ctrl_fed   = 0;       // أحداث دخلت المحلّل فعلاً
 long   g_ctrl_flips = 0;       // مرات تغيّر التصنيف
+long   g_story_fed  = 0;       // أحداث دخلت محرك القصة فعلاً
 ENUM_GBE_CONTROL g_ctrl_prev = GBE_CONTROL_CONTESTED;
 
 string CtrlName(const ENUM_GBE_CONTROL c)
@@ -121,6 +131,23 @@ bool IsControlEvent(const ENUM_GBE_EVENT_TYPE t)
 {
    return t == GBE_EVT_ATTACK || t == GBE_EVT_DEFENSE ||
           t == GBE_EVT_BREAK  || t == GBE_EVT_REJECTION;
+}
+
+// محرك القصة يقرأ ما يقرأه المحلّل + حدثي النهاية (لأنهما يُؤرشفان قصة قائمة).
+// NEW_BAR و STATE_CHANGE لا يدخلانه، وأحداث النهاية لا تدخل المحلّل أبداً.
+bool IsStoryEvent(const ENUM_GBE_EVENT_TYPE t)
+{
+   return IsControlEvent(t) || t == GBE_EVT_BATTLE_EXPIRED || t == GBE_EVT_BATTLE_EVICTED;
+}
+
+// بصمة مستقلة لمحرك القصة: إصدار المنطق + السعة. لا عتبات فيه، فلا شيء آخر يُضاف.
+// لا تدخل في بصمة ملف الأحداث عمداً: القصة لا تغيّر الأحداث المسجّلة.
+ulong StoryFingerprint()
+{
+   CFingerprint f;
+   f.AddInt("story_ver", GBE_STORY_LOGIC_VERSION);
+   f.AddInt("story_cap", InpMaxBattles);
+   return f.Value();
 }
 
 // بصمة مستقلة لمدخلات المحلّل. لا تدخل في بصمة ملف الأحداث عمداً:
@@ -299,6 +326,80 @@ void ReplayControlCheck()
                   b.score, CtrlName(b.control), b.event_count, b.first_id, b.last_id, fed, flips, bars, read_fail);
 }
 
+// فحص إعادة الإنتاج لمحرك القصة: يبني قصة جديدة من سجلات هذه الجلسة فقط ويقارنها بالحيّة.
+// يستعمل الصنف نفسه (ليس فحصاً مستقلاً للمعادلة) لكنه فحص أن السجل + الترتيب كافيان.
+// أحداث النهاية تُغذّى هنا (بخلاف المحلّل): القصة تحتاجها لتُؤرشف.
+// عند الاختلاف تُطبع قيمتا كل حقل: الحيـّة ثم المُعاد إنتاجها، بلا أي هامش.
+void ReplayStoryCheck()
+{
+   if(!g_story_on) return;
+   if(!InpLogEvents)
+   {
+      Print("[STORY] replay from store: skipped (InpLogEvents=false)");
+      return;
+   }
+   if(g_store_fail > 0)
+   {
+      PrintFormat("[STORY] replay from store: skipped (store failures=%I64d, the log is incomplete)", g_store_fail);
+      return;
+   }
+
+   CStoryEngine rp;
+   StoryParams sp;
+   sp.Reset();
+   sp.capacity = InpMaxBattles;
+   if(!rp.Init(sp))
+   {
+      Print("[STORY] replay from store: skipped (cannot init replay story)");
+      return;
+   }
+
+   g_store.Flush();
+   const ulong t0 = GetMicrosecondCount();
+   const long  n  = g_store.Count();
+   long read_fail = 0, fed = 0;
+   for(long i = g_store_start; i < n; i++)
+   {
+      MarketEvent e;
+      e.Reset();
+      if(!g_store.Read(i, e)) { read_fail++; continue; }
+      if(rp.OnEvent(e)) fed++;
+   }
+   const ulong us = GetMicrosecondCount() - t0;
+
+   const StoryResult a = g_story.Result();
+   const StoryResult b = rp.Result();
+   string diff = "";
+   if(read_fail > 0)                            diff += " read_fail";
+   if(a.fp != b.fp)                             diff += " fp";
+   if(a.opened != b.opened)                     diff += " opened";
+   if(a.ended != b.ended)                       diff += " ended";
+   if(a.active != b.active)                     diff += " active";
+   if(a.expired_unbroken != b.expired_unbroken) diff += " expired_unbroken";
+   if(a.expired_broken != b.expired_broken)     diff += " expired_broken";
+   if(a.evicted_unbroken != b.evicted_unbroken) diff += " evicted_unbroken";
+   if(a.evicted_broken != b.evicted_broken)     diff += " evicted_broken";
+   if(a.ambiguous_end != b.ambiguous_end)       diff += " ambiguous_end";
+   if(a.orphan_end != b.orphan_end)             diff += " orphan_end";
+   if(a.unmatched != b.unmatched)               diff += " unmatched";
+   if(a.overflow != b.overflow)                 diff += " overflow";
+   if(g_story_fed != fed)                       diff += " fed";
+
+   if(diff == "")
+      PrintFormat("[STORY] replay from store: MATCH | records=%I64d (from #%I64d) | fed=%I64d | opened=%I64d | ended=%I64d | active=%d | classes %I64d/%I64d/%I64d/%I64d | fp=%s | %.1f ms",
+                  n - g_store_start, g_store_start, fed, b.opened, b.ended, b.active,
+                  b.expired_unbroken, b.expired_broken, b.evicted_unbroken, b.evicted_broken,
+                  GBE_Hex64(b.fp), us / 1000.0);
+   else
+      PrintFormat("[STORY] replay from store: MISMATCH |%s | live: opened=%I64d ended=%I64d active=%d classes %I64d/%I64d/%I64d/%I64d ambiguous=%I64d orphan=%I64d unmatched=%I64d overflow=%I64d fed=%I64d fp=%s | replay: opened=%I64d ended=%I64d active=%d classes %I64d/%I64d/%I64d/%I64d ambiguous=%I64d orphan=%I64d unmatched=%I64d overflow=%I64d fed=%I64d fp=%s | read_fail=%I64d",
+                  diff,
+                  a.opened, a.ended, a.active, a.expired_unbroken, a.expired_broken, a.evicted_unbroken, a.evicted_broken,
+                  a.ambiguous_end, a.orphan_end, a.unmatched, a.overflow, g_story_fed, GBE_Hex64(a.fp),
+                  b.opened, b.ended, b.active, b.expired_unbroken, b.expired_broken, b.evicted_unbroken, b.evicted_broken,
+                  b.ambiguous_end, b.orphan_end, b.unmatched, b.overflow, fed, GBE_Hex64(b.fp),
+                  read_fail);
+}
+
 int OnInit()
 {
    if(StringFind(_Symbol, "XAU") != 0)
@@ -314,12 +415,13 @@ int OnInit()
       g_mode = GBE_EXEC_SIGNALS_ONLY;
    }
 
-   g_warm = false; g_detect = false; g_ctrl_on = false;
+   g_warm = false; g_detect = false; g_ctrl_on = false; g_story_on = false;
    g_bars_done = 0; g_store_fail = 0; g_store_start = 0;
    g_n_attack = 0; g_n_defense = 0; g_n_break = 0; g_n_reject = 0;
    g_n_expired = 0; g_n_evicted = 0;
    g_w_created = 0; g_w_expired = 0; g_w_evicted = 0;
    g_ctrl_fed = 0; g_ctrl_flips = 0; g_ctrl_prev = GBE_CONTROL_CONTESTED;
+   g_fp_story = 0; g_story_fed = 0;
 
    if(!g_events.Init(512))                            return INIT_FAILED;
    if(!g_data.Init(_Symbol, InpM5Bars, InpHtfBars))   return INIT_FAILED;
@@ -382,6 +484,26 @@ int OnInit()
       g_ctrl_on = true;
    }
 
+   // محرك القصة: طبقة مستقلة، تقرأ أحداث المعركة وحدها. لا تغيّر أي حدث ولا تغذّي المحلّل.
+   if(InpStory)
+   {
+      if(!g_detect)
+      {
+         Print("GoldBattleEngine: محرك القصة يحتاج InpDetect=true (مصدره أحداث المعركة)");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      StoryParams sp;
+      sp.Reset();
+      sp.capacity = InpMaxBattles;
+      if(!g_story.Init(sp))
+      {
+         PrintFormat("GoldBattleEngine: سعة محرك القصة غير صالحة (1..%d)", GBE_STORY_MAX_ACTIVE);
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      g_fp_story = StoryFingerprint();
+      g_story_on = true;
+   }
+
    // بصمة التكوين. عند إطفاء الكواشف تُمرَّر نوافذ وعتبات صفرية (لا يطابقها أي تكوين صالح).
    // مدخلات المحلّل ليست جزءاً منها عمداً: هي لا تغيّر الأحداث المسجّلة.
    {
@@ -431,12 +553,15 @@ int OnInit()
    g_probe_data.Init("DataUpdate", InpProfile);
    g_probe_bar.Init("NewBarPipeline", InpProfile);
 
-   PrintFormat("GoldBattleEngine v1.17 (phase 3) | mode=%d | %s | log=%s | profile=%s | detect=%s | config=%s",
+   PrintFormat("GoldBattleEngine v1.18 (phase 4) | mode=%d | %s | log=%s | profile=%s | detect=%s | config=%s",
                (int)g_mode, _Symbol, InpLogEvents ? "on" : "off", InpProfile ? "on" : "off",
                g_detect ? "on" : "off", GBE_Hex64(g_fp));
    if(g_ctrl_on)
       PrintFormat("[CONTROL] enabled | window=%d bars | ctrl config=%s | threshold=%.4f hysteresis=%.4f (placeholder, not calibrated)",
                   InpCtrlWindowBars, GBE_Hex64(g_fp_ctrl), InpCtrlThreshold, InpCtrlHysteresis);
+   if(g_story_on)
+      PrintFormat("[STORY] enabled | story v=%d | capacity=%d | story config=%s | end classes are counts only (no interpretation)",
+                  GBE_STORY_LOGIC_VERSION, InpMaxBattles, GBE_Hex64(g_fp_story));
    return INIT_SUCCEEDED;
 }
 
@@ -474,6 +599,8 @@ void OnTick()
          for(int j = 0; j < ne; j++)
          {
             Record(g_out[j]);
+            // Story Engine: الأنواع الستة (أفعال + حدثا النهاية). لا يغذّي المحلّل ولا يقرأ منه.
+            if(g_story_on && IsStoryEvent(g_out[j].type) && g_story.OnEvent(g_out[j])) g_story_fed++;
             // Control Analyzer: Attack/Defense/Break/Rejection فقط (NEW_BAR وأحداث النهاية لا تدخل).
             // العقد: أحداث الشمعة تُغذّى قبل OnBar لنفس الشمعة.
             if(g_ctrl_on && IsControlEvent(g_out[j].type) && g_control.OnEvent(g_out[j], r.time)) g_ctrl_fed++;
@@ -489,7 +616,7 @@ void OnTick()
          g_sm.Process(e);               // لا تُغذّى بأحداث المعركة قبل معايرة القواعد
          g_sm.OnBarClose(r.time);
          g_bars_done++;
-         // المراحل التالية: Story → Setup → Risk → Execute
+         // المراحل التالية: Setup → Risk → Execute
       }
       g_probe_bar.End();
    }
@@ -537,6 +664,18 @@ void OnDeinit(const int reason)
          tfs += StringFormat("%s%s=%.4f(n=%d)", (k > 0 ? " " : ""), TfShort(k), cr.score_tf[k], cr.count_tf[k]);
       PrintFormat("[CONTROL] per-tf (diagnostic only): %s", tfs);
       ReplayControlCheck();
+   }
+   if(g_story_on)
+   {
+      const StoryResult sr = g_story.Result();
+      // الأصناف الأربعة أعداد محضة: لا تفسير ولا استنتاج من أي قيمة فيها.
+      PrintFormat("[STORY] opened=%I64d | ended=%I64d | active=%d | expired_unbroken=%I64d | expired_broken=%I64d | evicted_unbroken=%I64d | evicted_broken=%I64d | ambiguous_end=%I64d | orphan_end=%I64d | unmatched=%I64d | overflow=%I64d | fed=%I64d | opened==ended+active: %s | fp=%s",
+                  sr.opened, sr.ended, sr.active, sr.expired_unbroken, sr.expired_broken,
+                  sr.evicted_unbroken, sr.evicted_broken, sr.ambiguous_end, sr.orphan_end,
+                  sr.unmatched, sr.overflow, g_story_fed,
+                  (sr.opened == (long)sr.ended + (long)sr.active) ? "OK" : "FAIL",
+                  GBE_Hex64(sr.fp));
+      ReplayStoryCheck();
    }
    g_store.Close();
 }
