@@ -85,7 +85,13 @@ input bool               InpStory          = true;         // تشغيل محر�
 input bool               InpDecEnabled      = false;                    // تشغيل طبقة القرار (يحتاج InpStory=true)
 input ENUM_GBE_DEC_POLICY InpDecBrokenPolicy   = GBE_DEC_NO_SIGNAL;    // معنى المستوى المكسور (أنت تحدده)
 input ENUM_GBE_DEC_POLICY InpDecUnbrokenPolicy = GBE_DEC_NO_SIGNAL;    // معنى المستوى غير المكسور (أنت تحدده)
-input bool               InpDecRequireControl = false;                  // فيتو: لا مرشّح إلا بموافقة تصنيف السيطرة
+// بوابة السيطرة كما في DESIGN_STAGE_C §2.4: نوعها enum لا bool.
+enum ENUM_GBE_CTRL_GATE
+{
+   GBE_CTRL_IGNORED = 0,   // لا فيتو: تصنيف السيطرة يُنسخ ولا يُحكم
+   GBE_CTRL_AGREE   = 1    // فيتو: لا مرشّح إلا إذا وافق تصنيف السيطرة الاتجاه
+};
+input ENUM_GBE_CTRL_GATE InpDecRequireControl = GBE_CTRL_IGNORED;          // فيتو السيطرة (NONE/AGREE)
 input int                InpDecMinStoryEvents = 1;                      // أقل عدد أحداث في القصة (الحد الرياضي = 1)
 input int                InpDecMaxCandidates  = 1;                      // 0 = كتم؛ نُبلّغ مرشّحاً واحداً لكل شمعة على الأكثر
 input int                InpDecCooldownBars   = 0;                      // 0 = بلا تهدئة (لا مسافة مخترعة)
@@ -293,7 +299,7 @@ void FillDecisionParams(DecisionParams &p)
    p.enabled = InpDecEnabled;
    p.broken_policy = InpDecBrokenPolicy;
    p.unbroken_policy = InpDecUnbrokenPolicy;
-   p.require_control = InpDecRequireControl;
+   p.require_control = (InpDecRequireControl == GBE_CTRL_AGREE);
    p.min_story_events = InpDecMinStoryEvents;
    p.max_candidates = InpDecMaxCandidates;
    p.cooldown_bars = InpDecCooldownBars;
@@ -308,7 +314,7 @@ ulong DecisionFingerprint()
    f.AddInt("enabled", InpDecEnabled ? 1 : 0);
    f.AddInt("broken_policy", (long)InpDecBrokenPolicy);
    f.AddInt("unbroken_policy", (long)InpDecUnbrokenPolicy);
-   f.AddInt("require_control", InpDecRequireControl ? 1 : 0);
+   f.AddInt("require_control", (InpDecRequireControl == GBE_CTRL_AGREE) ? 1 : 0);
    f.AddInt("min_events", InpDecMinStoryEvents);
    f.AddInt("max_candidates", InpDecMaxCandidates);
    f.AddInt("cooldown", InpDecCooldownBars);
@@ -572,7 +578,11 @@ void ReplayStoryCheck()
 // فالمقارنة تصبح بلا معنى — لذلك تُعلن تخطياً صريحاً بدل نتيجة زائفة.
 void ReplayDecisionCheck()
 {
-   if(!g_dec_on) return;
+   if(!g_dec_on)
+   {
+      Print("[DECISION] replay from store: skipped (InpDecEnabled=false)");
+      return;
+   }
    if(!InpLogEvents)
    {
       Print("[DECISION] replay from store: skipped (InpLogEvents=false)");
@@ -1022,6 +1032,19 @@ int OnInit()
       return INIT_FAILED;
    }
 
+   // لا يوجد تجاوز لقيد "حساب تجريبي": إطفاء InpExecDemoOnly يمنع التهيئة نفسها.
+   if(!InpExecDemoOnly)
+   {
+      Print("GoldBattleEngine: InpExecDemoOnly=false مرفوض: هذه النسخة لا ترسل إلا إلى حساب تجريبي، بلا تجاوز.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   // وضع التنفيذ يجب أن يسمح بالتنفيذ أصلاً.
+   if(InpExecEnabled && InpExecMode == GBE_EXEC_DISABLED)
+   {
+      Print("GoldBattleEngine: InpExecEnabled=true مع InpExecMode=DISABLED تناقض. اختر SIGNALS_ONLY أو AUTO.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
    if(InpTestSignal != GBE_TESTSIG_OFF && !InpTestSignalAck)
    {
       Print("GoldBattleEngine: إشارة اختبار السباكة مطلوبة بلا تأكيد. ضع InpTestSignalAck=true إن كنت متأكداً.");
@@ -1035,14 +1058,16 @@ int OnInit()
    if(InpTestSignal != GBE_TESTSIG_OFF)
       Print("[TEST] signal mode is ON | candidates are synthetic (alternating direction) | this is a wiring self-test, NOT a strategy");
 
+   // لا يُعاد كتابة الوضع المطلوب: السجل يقول ما طلبه المالك، والحقول gateway=/send= تقول
+   // ما سيحدث فعلاً. وضع AUTO بلا المفتاحين = تنفيذ وهمي، لا إرسال.
    g_mode = InpExecMode;
    if(g_mode == GBE_EXEC_AUTO)
    {
-      Print("AUTO غير متاح بعد (TradeExecutor لم يُبنَ). تم التحويل إلى SIGNALS_ONLY.");
-      PrintFormat("GoldBattleEngine: AUTO مطلوب، لكن الإرسال الحقيقي مقفول (release lock=%s | allow real send=%s). الوضع الفعلي: SIGNALS_ONLY + gateway=%s | send=NO",
-                  InpExecReleaseLock ? "ON" : "OFF", InpExecAllowRealSend ? "on" : "off",
-                  (InpExecReleaseLock && InpExecAllowRealSend) ? "real" : "mock(dryrun)");
-      g_mode = GBE_EXEC_SIGNALS_ONLY;
+      if(InpExecReleaseLock && InpExecAllowRealSend)
+         Print("GoldBattleEngine: AUTO مطلوب ومُفرج عنه | الإرسال الحقيقي ممكن، ومحصور بحساب تجريبي (أي حساب آخر يُرفض برمز NOT_DEMO)");
+      else
+         PrintFormat("GoldBattleEngine: AUTO مطلوب، لكن الإرسال الحقيقي مقفول (release lock=%s | allow real send=%s) | الوضع الفعلي: تنفيذ وهمي على gateway=mock | send=NO",
+                     InpExecReleaseLock ? "ON" : "OFF", InpExecAllowRealSend ? "on" : "off");
    }
 
    g_warm = false; g_detect = false; g_ctrl_on = false; g_story_on = false; g_dec_on = false;
@@ -1136,6 +1161,7 @@ int OnInit()
    }
 
    // طبقة القرار: تقرأ Story + Control فقط. لا تغيّر أي حدث ولا تكتب في السجل.
+   g_fp_dec = DecisionFingerprint();          // بصمة الإعداد حتى لو كانت الطبقة مطفأة
    if(InpDecEnabled)
    {
       if(!g_story_on)
@@ -1150,7 +1176,6 @@ int OnInit()
          Print("GoldBattleEngine: معاملات طبقة القرار غير صالحة. المطلوب: MinStoryEvents>=1 و MaxCandidates>=0 و CooldownBars>=0");
          return INIT_PARAMETERS_INCORRECT;
       }
-      g_fp_dec = DecisionFingerprint();
       g_dec_on = true;
    }
 
@@ -1209,9 +1234,18 @@ int OnInit()
       }
       FillExecParams(g_xp);
       g_xp.gateway = g_exec_real ? GBE_GW_REAL : GBE_GW_DRYRUN;
+      // SIGNALS_ONLY: الطبقة تعمل وتُحصي، لكن كل نية تُرفض بنيوياً بـ DISABLED.
+      // لا تعبئة وهمية ولا حقيقية في هذا الوضع.
+      if(InpExecMode == GBE_EXEC_SIGNALS_ONLY)
+         g_xp.enabled = false;
       if(!g_exec.Init(g_xp))
       {
          Print("GoldBattleEngine: معاملات التنفيذ غير صالحة (max_open/timeout/dedup لا تقبل السالب)");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      if(g_exec_real && !InpExecPersistState)
+      {
+         Print("GoldBattleEngine: الإرسال الحقيقي يحتاج InpExecPersistState=true. بلا أرضية استئناف محفوظة لا يمكن ضمان منع التكرار بعد إعادة التشغيل ⇒ رفض.");
          return INIT_PARAMETERS_INCORRECT;
       }
       g_fp_exec = ExecFingerprint(g_xp);
@@ -1240,6 +1274,14 @@ int OnInit()
       }
       else
          Print("[EXEC] restart state: persistence off (InpExecPersistState=false; the floor is unseeded)");
+
+      // مصالحة بداية الجلسة: قراءة فقط لما يملكه هذا الإكسبيرت (magic + رمز).
+      const int mine = g_exec_real ? g_gw_real.OpenCount() : g_gw_mock.OpenCount();
+      PrintFormat("[EXEC] reconcile | gateway=%s | fills=%s | positions(magic+symbol)=%d | max_open=%d | journal=0 | kill_switch=%s",
+                  GwName(g_xp.gateway), g_exec_real ? "demo-broker" : "mock(in-memory)",
+                  mine, g_xp.max_open, InpExecKillSwitch ? "ON" : "off");
+      if(InpExecMode == GBE_EXEC_SIGNALS_ONLY)
+         Print("[EXEC] mode=SIGNALS_ONLY: التنفيذ معطّل بنيوياً (كل نية ⇒ DISABLED)؛ لا تعبئة وهمية ولا حقيقية.");
       g_exec_on = true;
    }
 
@@ -1301,11 +1343,12 @@ int OnInit()
    if(g_story_on)
       PrintFormat("[STORY] enabled | story v=%d | capacity=%d | story config=%s | end classes are counts only (no interpretation)",
                   GBE_STORY_LOGIC_VERSION, InpMaxBattles, GBE_Hex64(g_fp_story));
-   if(g_dec_on)
-      PrintFormat("[DECISION] enabled | decision v=%d | broken_policy=%s | unbroken_policy=%s | control=%s | min_events=%d | max_candidates=%d | cooldown=%d bars | dec config=%s",
-                  GBE_DECISION_LOGIC_VERSION, DecPolicyName(InpDecBrokenPolicy), DecPolicyName(InpDecUnbrokenPolicy),
-                  InpDecRequireControl ? "veto(AGREE)" : "ignored", InpDecMinStoryEvents, InpDecMaxCandidates,
-                  InpDecCooldownBars, GBE_Hex64(g_fp_dec));
+   // DESIGN_STAGE_C §8: هذا السطر يظهر دائماً، وبقيمة enabled صريحة.
+   PrintFormat("[DECISION] enabled | decision v=%d | enabled=%s | broken_policy=%s | unbroken_policy=%s | control=%s | min_events=%d | max_candidates=%d | cooldown=%d bars | dec config=%s",
+               GBE_DECISION_LOGIC_VERSION, g_dec_on ? "YES" : "NO",
+               DecPolicyName(InpDecBrokenPolicy), DecPolicyName(InpDecUnbrokenPolicy),
+               (InpDecRequireControl == GBE_CTRL_AGREE) ? "veto(AGREE)" : "ignored", InpDecMinStoryEvents, InpDecMaxCandidates,
+               InpDecCooldownBars, GBE_Hex64(g_fp_dec));
    if(g_risk_on)
       PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | margin_pct=%.4f | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d | risk config=%s",
                   GBE_RISK_LOGIC_VERSION, g_rp.volume_lots, g_rp.sl_points, g_rp.tp_points, g_rp.max_risk_money,
@@ -1315,9 +1358,10 @@ int OnInit()
                   g_acct.equity, g_acct.open_positions, g_acct.open_risk_money, g_acct.open_risk_unknown,
                   GBE_Hex64(g_fp_risk));
    if(g_exec_on)
-      PrintFormat("[EXEC] enabled | exec v=%d | requested_mode=%s | gateway=%s | send=%s | release_lock=%s | allow_real_send=%s | demo_only=%s | kill_switch=%s | max_open=%d | timeout=%d bars | dedup=%d bars | exec config=%s",
+      PrintFormat("[EXEC] enabled | exec v=%d | requested_mode=%s | gateway=%s | send=%s | fills=%s | release_lock=%s | allow_real_send=%s | demo_only=%s | kill_switch=%s | max_open=%d | timeout=%d bars | dedup=%d bars | exec config=%s",
                   GBE_EXEC_LOGIC_VERSION, EnumToString(g_mode), GwName(g_xp.gateway),
                   g_exec_real ? "YES" : "NO (no gateway can send)",
+                  g_exec_real ? "demo-broker" : "mock(in-memory)",
                   InpExecReleaseLock ? "ON" : "OFF", InpExecAllowRealSend ? "on" : "off",
                   InpExecDemoOnly ? "yes" : "no", InpExecKillSwitch ? "ON" : "off",
                   g_xp.max_open, g_xp.timeout_bars, g_xp.dedup_bars, GBE_Hex64(g_fp_exec));
@@ -1525,8 +1569,9 @@ void OnDeinit(const int reason)
       Transaction tx;
       tx.Reset();
       const bool has = g_exec.JournalAt(0, tx);
-      PrintFormat("[EXEC] bars=%I64d | intents=%I64d | filled=%I64d | partial=%I64d | rejected=%I64d | expired=%I64d | unknown=%I64d | open=%d | last=ticket:%I64u state:%s retcode:%u reason:%s | txn_seen=%I64d | fp=%s",
-                  g_exec.Bars(), g_exec.Intents(), g_exec.Filled(), g_exec.Partial(), g_exec.Rejected(),
+      PrintFormat("[EXEC] bars=%I64d | intents=%I64d | filled=%I64d (mock=%I64d demo=%I64d) | partial=%I64d | rejected=%I64d | expired=%I64d | unknown=%I64d | open=%d | last=ticket:%I64u state:%s retcode:%u reason:%s | txn_seen=%I64d | fp=%s",
+                  g_exec.Bars(), g_exec.Intents(), g_exec.Filled(), g_exec.FilledMock(), g_exec.FilledDemo(),
+                  g_exec.Partial(), g_exec.Rejected(),
                   g_exec.Expired(), g_exec.Unknown(),
                   g_exec_real ? g_gw_real.OpenCount() : g_gw_mock.OpenCount(),
                   has ? tx.ticket : (ulong)0,
