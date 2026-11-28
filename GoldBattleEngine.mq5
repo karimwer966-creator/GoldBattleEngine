@@ -1,5 +1,5 @@
 #property copyright "GoldBattleEngine"
-#property version   "1.19"
+#property version   "1.20"
 
 #include "Core/Types.mqh"
 #include "Core/Performance.mqh"
@@ -15,6 +15,14 @@
 #include "Intelligence/ControlAnalyzer.mqh"
 #include "Intelligence/StoryEngine.mqh"
 #include "Intelligence/DecisionEngine.mqh"
+#include "Risk/RiskTypes.mqh"
+#include "Risk/RiskManager.mqh"
+#include "Risk/RiskAdapter.mqh"
+#include "Execution/ExecTypes.mqh"
+#include "Execution/Gateway.mqh"
+#include "Execution/RealGateway.mqh"
+#include "Execution/TradeExecutor.mqh"
+#include "Execution/ExecState.mqh"
 
 // سعة مصفوفة أحداث الشمعة الواحدة. الحد الأقصى النظري من المتتبّع:
 // 3 أحداث لكل مستوى (Attack/Defense + EVICTED + Break/Rejection) × (GBE_NTF*2) مستوى
@@ -78,6 +86,35 @@ input int                InpDecMaxCandidates  = 1;                      // 0 = �
 input int                InpDecCooldownBars   = 0;                      // 0 = بلا تهدئة (لا مسافة مخترعة)
 input bool               InpDecLogEveryBar    = false;                  // سطر تشخيصي لكل شمعة (سجل كبير)
 
+// ---- طبقة المخاطرة (Risk) ----
+// لا حد مالي واحد هنا له قيمة افتراضية «معقولة»: كلها 0 = غير مهيّأ ⇒ رفض صريح.
+input bool               InpRiskEnabled         = false;   // تشغيل المخاطرة (يحتاج InpDecEnabled)
+input double             InpRiskVolumeLots      = 0.0;     // الحجم باللوت (0 = غير مهيّأ)
+input int                InpRiskSlPoints        = 0;       // الوقف بالنقاط (0 = لا وقف ⇒ رفض)
+input int                InpRiskTpPoints        = 0;       // الهدف بالنقاط (0 = بلا هدف)
+input double             InpRiskMaxRiskMoney    = 0.0;     // أقصى مخاطرة للصفقة (عملة الحساب)
+input double             InpRiskMaxOpenRisk     = 0.0;     // ميزانية تراكمية (0 = البوابة مطفأة)
+input int                InpRiskMaxPositions    = 0;       // أقصى عدد مراكز (0 = غير مهيّأ ⇒ رفض)
+input double             InpRiskMaxMarginPct    = 0.0;     // 0 = فحص الهامش مطفأ، وإلا (0,1]
+input int                InpRiskDupBars         = 0;       // نافذة منع تكرار المستوى (0 = مطفأة)
+input int                InpRiskCooldownBars    = 0;       // تهدئة بين القبولات (0 = مطفأة)
+input bool               InpRiskLogEveryBar     = false;   // سطر تشخيصي لكل شمعة
+
+// ---- طبقة التنفيذ (Execution) ----
+// لا إرسال حقيقي في هذه النسخة: القفل مطفأ افتراضياً و InpExecAllowRealSend=false.
+input bool               InpExecEnabled         = false;   // تشغيل التنفيذ (يحتاج InpRiskEnabled)
+input int                InpExecMaxOpen         = 0;       // أقصى ما تفتحه البوابة (0 = غير مهيّأ ⇒ رفض)
+input int                InpExecTimeoutBars     = 0;       // مهلة العملية بالشموع (0 = غير مهيّأ ⇒ رفض)
+input int                InpExecDedupBars       = 0;       // نافذة منع تكرار النية (0 = مطفأة)
+input bool               InpExecKillSwitch      = false;   // مفتاح إيقاف: يرفض كل شيء أولاً
+input bool               InpExecReleaseLock     = false;   // قفل الإفراج للبوابة الحقيقية (يجب أن يبقى false)
+input bool               InpExecAllowRealSend   = false;   // إذن الإرسال الحقيقي (منفصل عن القفل)
+input bool               InpExecDemoOnly        = true;    // البوابة الحقيقية: حساب تجريبي فقط
+input ulong              InpExecMagic           = 0;       // معرّف الطلبات (0 = غير مهيّأ للبوابة الحقيقية)
+input bool               InpExecLogEveryBar     = false;   // سطر تشخيصي لكل شمعة
+input bool               InpExecPersistState    = false;   // حفظ/تحميل أرضية إعادة التشغيل (ملف صغير)
+input string             InpExecStateFile       = "GBE_exec_state.bin";  // اسم الملف في MQL5/Files
+
 CDataManager              g_data;
 CRingBuffer<MarketEvent>  g_events;      // الذاكرة القصيرة (Hybrid)
 CEventStore               g_store;       // السجل التاريخي (Hybrid)
@@ -89,6 +126,16 @@ CBattleTracker            g_battles;
 CControlAnalyzer          g_control;
 CStoryEngine              g_story;
 CDecisionEngine           g_decision;
+CRiskManager              g_risk;
+CRiskAdapter              g_risk_adapter;
+CDryRunGateway            g_gw_mock;     // البوابة الوحيدة المستخدمة في هذه النسخة
+CRealGateway              g_gw_real;     // كاملة ومقفلة
+CTradeExecutor            g_exec;
+CExecStateStore           g_exec_state;   // أرضية إعادة التشغيل (اختيارية)
+RiskParams                g_rp;          // مدخلات المخاطرة (للتهيئة وللبصمة)
+ExecParams                g_xp;          // مدخلات التنفيذ (للتهيئة وللبصمة)
+SymbolSpec                g_spec;        // لقطة مجمّدة عند التهيئة: نفسها للحي والإعادة
+AccountSnapshot           g_acct;        // لقطة مجمّدة: لا تُقرأ المنصّة في الإعادة
 ControlParams             g_cp;          // مدخلات المحلّل (تُستعمل أيضاً في فحص Replay)
 CPerfProbe                g_probe_tick, g_probe_data, g_probe_bar;
 
@@ -100,11 +147,18 @@ bool   g_warm       = false;   // تم تمرير التاريخ المحمّل 
 bool   g_detect     = false;
 bool   g_ctrl_on    = false;
 bool   g_story_on   = false;
-bool   g_dec_on     = false;
+bool   g_dec_on     = false;   // طبقة القرار
+bool   g_risk_on    = false;   // طبقة المخاطرة
+bool   g_exec_on    = false;   // طبقة التنفيذ
+bool   g_exec_real  = false;   // بوابة حقيقية؟ (تبقى false في هذه النسخة)
 ulong  g_fp         = 0;       // بصمة التكوين (تحدد أي ملف أحداث نكمل)
 ulong  g_fp_ctrl    = 0;       // بصمة مدخلات المحلّل (لا تدخل في ملف الأحداث)
 ulong  g_fp_story   = 0;       // بصمة محرك القصة (لا تدخل في ملف الأحداث)
 ulong  g_fp_dec     = 0;       // بصمة طبقة القرار (لا تدخل في ملف الأحداث)
+ulong  g_fp_risk    = 0;       // بصمة المخاطرة
+ulong  g_fp_exec    = 0;       // بصمة التنفيذ
+ulong  g_sym_hash   = 0;       // بصمة الرمز (لأصل النية لا للبصمات القائمة)
+long   g_txn_seen   = 0;       // أحداث OnTradeTransaction المستلمة
 long   g_bars_done  = 0;       // شموع M5 المعالجة بعد الـ warm-up
 long   g_store_fail = 0;
 long   g_store_start = 0;      // عدد سجلات الملف عند بدء هذه الجلسة (بداية Replay)
@@ -604,6 +658,321 @@ void ReplayDecisionCheck()
                   read_fail);
 }
 
+
+//=========================== المخاطرة والتنفيذ ===========================
+string RiskReasonName(const int r)
+{
+   switch(r)
+   {
+      case GBE_RISK_R_OK:               return "OK";
+      case GBE_RISK_R_DISABLED:         return "DISABLED";
+      case GBE_RISK_R_NO_REQUEST:       return "NO_REQUEST";
+      case GBE_RISK_R_NOT_CONFIGURED:   return "NOT_CONFIGURED";
+      case GBE_RISK_R_NO_STOP:          return "NO_STOP";
+      case GBE_RISK_R_BAD_SPEC:         return "BAD_SPEC";
+      case GBE_RISK_R_ACCOUNT_INVALID:  return "ACCOUNT_INVALID";
+      case GBE_RISK_R_VOLUME_BELOW_MIN: return "VOLUME_BELOW_MIN";
+      case GBE_RISK_R_VOLUME_ABOVE_MAX: return "VOLUME_ABOVE_MAX";
+      case GBE_RISK_R_VOLUME_NOT_STEP:  return "VOLUME_NOT_STEP";
+      case GBE_RISK_R_STOP_TOO_CLOSE:   return "STOP_TOO_CLOSE";
+      case GBE_RISK_R_COOLDOWN:         return "COOLDOWN";
+      case GBE_RISK_R_DUPLICATE_LEVEL:  return "DUPLICATE_LEVEL";
+      case GBE_RISK_R_RISK_OVER_BUDGET: return "RISK_OVER_BUDGET";
+      case GBE_RISK_R_MAX_POSITIONS:    return "MAX_POSITIONS";
+      case GBE_RISK_R_MARGIN_UNKNOWN:   return "MARGIN_UNKNOWN";
+      case GBE_RISK_R_MARGIN_OVER:      return "MARGIN_OVER";
+      case GBE_RISK_R_EXPOSURE_OVER:    return "EXPOSURE_OVER";
+      case GBE_RISK_R_EXPOSURE_UNKNOWN: return "EXPOSURE_UNKNOWN";
+   }
+   return "?";
+}
+
+string ExecReasonName(const int r)
+{
+   switch(r)
+   {
+      case GBE_EXEC_R_OK:                      return "OK";
+      case GBE_EXEC_R_DISABLED:                return "DISABLED";
+      case GBE_EXEC_R_NO_APPROVAL:             return "NO_APPROVAL";
+      case GBE_EXEC_R_NOT_CONFIGURED:          return "NOT_CONFIGURED";
+      case GBE_EXEC_R_BAD_INTENT:              return "BAD_INTENT";
+      case GBE_EXEC_R_GATEWAY_REFUSED:         return "GATEWAY_REFUSED";
+      case GBE_EXEC_R_GATEWAY_NOT_IMPLEMENTED: return "GATEWAY_NOT_IMPLEMENTED";
+      case GBE_EXEC_R_GATEWAY_MISMATCH:        return "GATEWAY_MISMATCH";
+      case GBE_EXEC_R_MAX_OPEN:                return "MAX_OPEN";
+      case GBE_EXEC_R_DUPLICATE_INTENT:        return "DUPLICATE_INTENT";
+      case GBE_EXEC_R_ID_EXHAUSTED:            return "ID_EXHAUSTED";
+      case GBE_EXEC_R_TIMEOUT:                 return "TIMEOUT";
+      case GBE_EXEC_R_KILL_SWITCH:             return "KILL_SWITCH";
+      case GBE_EXEC_R_REAL_SEND_LOCKED:        return "REAL_SEND_LOCKED";
+      case GBE_EXEC_R_TRADE_NOT_ALLOWED:       return "TRADE_NOT_ALLOWED";
+      case GBE_EXEC_R_NOT_DEMO:                return "NOT_DEMO";
+      case GBE_EXEC_R_SYMBOL_TRADE_DISABLED:   return "SYMBOL_TRADE_DISABLED";
+      case GBE_EXEC_R_UNKNOWN_OUTCOME:         return "UNKNOWN_OUTCOME";
+      case GBE_EXEC_R_IDENTITY_REPLAY:         return "IDENTITY_REPLAY";
+   }
+   return "?";
+}
+
+string TxnStateName(const ENUM_GBE_TXN_STATE st)
+{
+   switch(st)
+   {
+      case GBE_TXN_PENDING:  return "PENDING";
+      case GBE_TXN_SENT:     return "SENT";
+      case GBE_TXN_ACCEPTED: return "ACCEPTED";
+      case GBE_TXN_FILLED:   return "FILLED";
+      case GBE_TXN_REJECTED: return "REJECTED";
+      case GBE_TXN_EXPIRED:  return "EXPIRED";
+      case GBE_TXN_PARTIAL:  return "PARTIAL";
+      case GBE_TXN_UNKNOWN:  return "UNKNOWN";
+      default:               return "NONE";
+   }
+}
+
+string GwName(const int kind)
+{
+   if(kind == GBE_GW_DRYRUN) return "dryrun";
+   if(kind == GBE_GW_REAL)   return "real";
+   if(kind == GBE_GW_LIVE)   return "live(not implemented)";
+   return "none";
+}
+
+ulong SymbolHash()
+{
+   CFingerprint f;
+   f.AddString("symbol", _Symbol);
+   return f.Value();
+}
+
+// مدخلات المخاطرة في مكان واحد: التهيئة والإعادة تستعملان الشيء نفسه.
+void FillRiskParams(RiskParams &p)
+{
+   p.Reset();
+   p.enabled             = InpRiskEnabled;
+   p.volume_lots         = InpRiskVolumeLots;
+   p.sl_points           = InpRiskSlPoints;
+   p.tp_points           = InpRiskTpPoints;
+   p.max_risk_money      = InpRiskMaxRiskMoney;
+   p.max_open_risk_money = InpRiskMaxOpenRisk;
+   p.max_positions       = InpRiskMaxPositions;
+   p.max_margin_pct      = InpRiskMaxMarginPct;
+   p.dup_window_bars     = InpRiskDupBars;
+   p.cooldown_bars       = InpRiskCooldownBars;
+}
+
+// بصمة مستقلة للمخاطرة: إصدارها + كل مدخلاتها. لا تدخل في بصمة ملف الأحداث.
+ulong RiskFingerprint()
+{
+   CFingerprint f;
+   f.AddInt("risk_ver", GBE_RISK_LOGIC_VERSION);
+   f.AddInt("enabled", InpRiskEnabled ? 1 : 0);
+   f.AddDouble("volume", InpRiskVolumeLots);
+   f.AddInt("sl", InpRiskSlPoints);
+   f.AddInt("tp", InpRiskTpPoints);
+   f.AddDouble("max_risk", InpRiskMaxRiskMoney);
+   f.AddDouble("max_open_risk", InpRiskMaxOpenRisk);
+   f.AddInt("max_pos", InpRiskMaxPositions);
+   f.AddDouble("margin_pct", InpRiskMaxMarginPct);
+   f.AddInt("dup", InpRiskDupBars);
+   f.AddInt("cooldown", InpRiskCooldownBars);
+   return f.Value();
+}
+
+void FillExecParams(ExecParams &p)
+{
+   p.Reset();
+   p.enabled         = InpExecEnabled;
+   p.gateway         = GBE_GW_DRYRUN;      // يُستبدل بعد اختيار البوابة
+   p.max_open        = InpExecMaxOpen;
+   p.timeout_bars    = InpExecTimeoutBars;
+   p.dedup_bars      = InpExecDedupBars;
+   p.kill_switch     = InpExecKillSwitch;
+   p.allow_real_send = InpExecAllowRealSend;
+   p.release_lock    = InpExecReleaseLock;
+   p.demo_only       = InpExecDemoOnly;
+}
+
+ulong ExecFingerprint(const ExecParams &p)
+{
+   CFingerprint f;
+   f.AddInt("exec_ver", GBE_EXEC_LOGIC_VERSION);
+   f.AddInt("enabled", p.enabled ? 1 : 0);
+   f.AddInt("gateway", p.gateway);
+   f.AddInt("max_open", p.max_open);
+   f.AddInt("timeout", p.timeout_bars);
+   f.AddInt("dedup", p.dedup_bars);
+   f.AddInt("kill", p.kill_switch ? 1 : 0);
+   f.AddInt("allow_real", p.allow_real_send ? 1 : 0);
+   f.AddInt("release_lock", p.release_lock ? 1 : 0);
+   f.AddInt("demo_only", p.demo_only ? 1 : 0);
+   return f.Value();
+}
+
+// محوّل صريح: DecisionResult -> RiskRequest (لا تبعية عكسية بين الطبقتين).
+void FillRiskRequest(const DecisionResult &d, RiskRequest &q)
+{
+   q.Reset();
+   q.has_candidate    = d.has_setup;
+   q.direction        = d.decision;
+   q.tf               = d.tf;
+   q.kind             = d.kind;
+   q.price            = d.price;
+   q.bar_time         = d.bar_time;
+   q.evidence_count   = d.evidence_count;
+   for(int i = 0; i < d.evidence_count && i < GBE_RISK_MAX_EVIDENCE; i++) q.evidence[i] = d.evidence[i];
+   if(d.evidence_count > 0)
+   {
+      q.story_first_id = d.evidence[0];
+      q.story_last_id  = d.evidence[d.evidence_count - 1];
+   }
+}
+
+
+// شمعة واحدة في الإعادة: نفس ترتيب الحي تماماً.
+void ReplayRiskExecBar(const datetime t, CStoryEngine &rs, CControlAnalyzer &rc, CDecisionEngine &rd,
+                       CRiskManager &rk, CTradeExecutor &re, CDryRunGateway &gw)
+{
+   rc.OnBar(t);
+   ControlResult cr = rc.Result();
+   rd.OnBar(t, rs, cr);
+   DecisionResult dr = rd.Result();
+   RiskRequest rq;
+   FillRiskRequest(dr, rq);
+   rk.Evaluate(rq, g_spec, g_acct);
+   RiskResult rr = rk.Result();
+   re.OnBar(rr, gw, g_sym_hash);
+}
+
+// فحص إعادة الإنتاج للمخاطرة والتنفيذ معاً في مرور واحد، بنفس ترتيب التغذية الحي.
+// اللقطة المستخدمة هي g_spec / g_acct المجمّدتان عند التهيئة: لا تُقرأ حالة الحساب اليوم.
+void ReplayRiskExecCheck()
+{
+   if(!g_risk_on) return;
+   if(!InpLogEvents)
+   {
+      Print("[RISK] replay from store: skipped (InpLogEvents=false)");
+      return;
+   }
+   if(g_store_fail > 0)
+   {
+      PrintFormat("[RISK] replay from store: skipped (store failures=%I64d, the log is incomplete)", g_store_fail);
+      return;
+   }
+   if(!g_ctrl_on)
+   {
+      Print("[RISK] replay from store: skipped (InpControl=false: the live input would differ)");
+      return;
+   }
+   if(g_exec_real)
+   {
+      Print("[EXEC] replay from store: skipped (real gateway selected: replay is always a mock run)");
+      return;
+   }
+
+   StoryParams sp;
+   sp.Reset();
+   sp.capacity = InpMaxBattles;
+   CStoryEngine rs;
+   if(!rs.Init(sp)) { Print("[RISK] replay from store: skipped (cannot init replay story)"); return; }
+
+   CControlAnalyzer rc;
+   if(!rc.Init(g_cp)) { Print("[RISK] replay from store: skipped (cannot init replay control)"); return; }
+
+   DecisionParams dp;
+   FillDecisionParams(dp);
+   CDecisionEngine rd;
+   if(!rd.Init(dp)) { Print("[RISK] replay from store: skipped (cannot init replay decision)"); return; }
+
+   CRiskManager rk;
+   if(!rk.Init(g_rp)) { Print("[RISK] replay from store: skipped (cannot init replay risk)"); return; }
+
+   CTradeExecutor re;
+   if(!re.Init(g_xp)) { Print("[RISK] replay from store: skipped (cannot init replay executor)"); return; }
+   CDryRunGateway gw;
+
+   g_store.Flush();
+   const long n = g_store.Count();
+   long read_fail = 0, bars = 0;
+   datetime pending = 0;
+   const ulong t0 = GetMicrosecondCount();
+   for(long i = g_store_start; i < n; i++)
+   {
+      MarketEvent e;
+      e.Reset();
+      if(!g_store.Read(i, e)) { read_fail++; continue; }
+      if(e.type == GBE_EVT_NEW_BAR)
+      {
+         if(pending != 0)
+         {
+            ReplayRiskExecBar(pending, rs, rc, rd, rk, re, gw);
+            bars++;
+         }
+         pending = e.time;
+      }
+      else
+      {
+         if(IsControlEvent(e.type)) rc.OnEvent(e, (pending != 0) ? pending : e.time);
+         rs.OnEvent(e);
+      }
+   }
+   if(pending != 0)
+   {
+      ReplayRiskExecBar(pending, rs, rc, rd, rk, re, gw);
+      bars++;
+   }
+   const ulong us = GetMicrosecondCount() - t0;
+
+   string d1 = "";
+   if(read_fail > 0)                       d1 += " read_fail";
+   if(g_risk.Bars() != bars)               d1 += " bars";
+   if(g_risk.Bars() != rk.Bars())          d1 += " replay_bars";
+   if(g_risk.Approved() != rk.Approved())  d1 += " approved";
+   if(g_risk.Rejected() != rk.Rejected())  d1 += " rejected";
+   if(g_risk.Fp() != rk.Fp())              d1 += " fp";
+   for(int k = 0; k < GBE_RISK_MAX_REASONS; k++)
+      if(g_risk.ReasonCount(k) != rk.ReasonCount(k)) { d1 += " reasons"; break; }
+
+   if(d1 == "")
+      PrintFormat("[RISK] replay from store: MATCH | records=%I64d (from #%I64d) | bars=%I64d | approved=%I64d | rejected=%I64d | fp=%s | %.1f ms",
+                  n - g_store_start, g_store_start, bars, rk.Approved(), rk.Rejected(),
+                  GBE_Hex64(rk.Fp()), us / 1000.0);
+   else
+      PrintFormat("[RISK] replay from store: MISMATCH |%s | live: bars=%I64d approved=%I64d rejected=%I64d fp=%s | replay: bars=%I64d approved=%I64d rejected=%I64d fp=%s | read_fail=%I64d",
+                  d1,
+                  g_risk.Bars(), g_risk.Approved(), g_risk.Rejected(), GBE_Hex64(g_risk.Fp()),
+                  rk.Bars(), rk.Approved(), rk.Rejected(), GBE_Hex64(rk.Fp()),
+                  read_fail);
+
+   if(!g_exec_on)
+   {
+      Print("[EXEC] replay from store: skipped (InpExecEnabled=false)");
+      return;
+   }
+
+   string d2 = "";
+   if(g_exec.Bars() != bars)                d2 += " bars";
+   if(g_exec.Bars() != re.Bars())           d2 += " replay_bars";
+   if(g_exec.Intents() != re.Intents())     d2 += " intents";
+   if(g_exec.Filled() != re.Filled())       d2 += " filled";
+   if(g_exec.Rejected() != re.Rejected())   d2 += " rejected";
+   if(g_exec.Expired() != re.Expired())     d2 += " expired";
+   if(g_exec.Fp() != re.Fp())               d2 += " fp";
+   for(int k = 0; k < GBE_EXEC_MAX_REASONS; k++)
+      if(g_exec.ReasonCount(k) != re.ReasonCount(k)) { d2 += " reasons"; break; }
+
+   if(d2 == "")
+      PrintFormat("[EXEC] replay from store: MATCH | records=%I64d (from #%I64d) | bars=%I64d | intents=%I64d | filled=%I64d | rejected=%I64d | fp=%s | %.1f ms",
+                  n - g_store_start, g_store_start, bars, re.Intents(), re.Filled(), re.Rejected(),
+                  GBE_Hex64(re.Fp()), us / 1000.0);
+   else
+      PrintFormat("[EXEC] replay from store: MISMATCH |%s | live: bars=%I64d intents=%I64d filled=%I64d rejected=%I64d fp=%s | replay: bars=%I64d intents=%I64d filled=%I64d rejected=%I64d fp=%s | read_fail=%I64d",
+                  d2,
+                  g_exec.Bars(), g_exec.Intents(), g_exec.Filled(), g_exec.Rejected(), GBE_Hex64(g_exec.Fp()),
+                  re.Bars(), re.Intents(), re.Filled(), re.Rejected(), GBE_Hex64(re.Fp()),
+                  read_fail);
+}
+
 int OnInit()
 {
    if(StringFind(_Symbol, "XAU") != 0)
@@ -616,16 +985,20 @@ int OnInit()
    if(g_mode == GBE_EXEC_AUTO)
    {
       Print("AUTO غير متاح بعد (TradeExecutor لم يُبنَ). تم التحويل إلى SIGNALS_ONLY.");
+      PrintFormat("GoldBattleEngine: AUTO مطلوب، لكن الإرسال الحقيقي مقفول (release lock=%s | allow real send=%s). الوضع الفعلي: SIGNALS_ONLY + gateway=%s | send=NO",
+                  InpExecReleaseLock ? "ON" : "OFF", InpExecAllowRealSend ? "on" : "off",
+                  (InpExecReleaseLock && InpExecAllowRealSend) ? "real" : "mock(dryrun)");
       g_mode = GBE_EXEC_SIGNALS_ONLY;
    }
 
    g_warm = false; g_detect = false; g_ctrl_on = false; g_story_on = false; g_dec_on = false;
+   g_risk_on = false; g_exec_on = false; g_exec_real = false;
    g_bars_done = 0; g_store_fail = 0; g_store_start = 0;
    g_n_attack = 0; g_n_defense = 0; g_n_break = 0; g_n_reject = 0;
    g_n_expired = 0; g_n_evicted = 0;
    g_w_created = 0; g_w_expired = 0; g_w_evicted = 0;
    g_ctrl_fed = 0; g_ctrl_flips = 0; g_ctrl_prev = GBE_CONTROL_CONTESTED;
-   g_fp_story = 0; g_story_fed = 0; g_fp_dec = 0;
+   g_fp_story = 0; g_story_fed = 0; g_fp_dec = 0; g_fp_risk = 0; g_fp_exec = 0; g_sym_hash = 0; g_txn_seen = 0;
 
    if(!g_events.Init(512))                            return INIT_FAILED;
    if(!g_data.Init(_Symbol, InpM5Bars, InpHtfBars))   return INIT_FAILED;
@@ -727,6 +1100,81 @@ int OnInit()
       g_dec_on = true;
    }
 
+   // ---- المخاطرة: تحتاج قراراً مفعّلاً. اللقطة تُجمَّد الآن وتُستعمل حياً وفي الإعادة ----
+   if(InpRiskEnabled)
+   {
+      if(!g_dec_on)
+      {
+         Print("GoldBattleEngine: طبقة المخاطرة تحتاج InpDecEnabled=true (مصدرها القرار)");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      FillRiskParams(g_rp);
+      if(!g_risk.Init(g_rp))
+      {
+         Print("GoldBattleEngine: معاملات المخاطرة غير صالحة (قيمة سالبة أو نسبة هامش > 1)");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      if(!g_risk_adapter.LoadSpec(_Symbol, g_spec))
+      {
+         Print("GoldBattleEngine: مواصفات الرمز غير قابلة للاستخدام (point/tick/step أو tick_value معدوم). لا مخاطرة بلا مواصفات.");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      if(!g_risk_adapter.LoadAccountWithRisk(g_acct, _Symbol, g_spec))
+      {
+         Print("GoldBattleEngine: لقطة الحساب غير صالحة عند التهيئة");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      g_sym_hash = SymbolHash();
+      g_fp_risk  = RiskFingerprint();
+      g_risk_on  = true;
+   }
+
+   // ---- التنفيذ: يحتاج مخاطرة مفعّلة. البوابة الحقيقية لا تُختار إلا بقفل وإذن معاً ----
+   if(InpExecEnabled)
+   {
+      if(!g_risk_on)
+      {
+         Print("GoldBattleEngine: طبقة التنفيذ تحتاج InpRiskEnabled=true");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      g_exec_real = (InpExecReleaseLock && InpExecAllowRealSend);
+      g_gw_real.Config(InpExecReleaseLock, InpExecAllowRealSend, InpExecDemoOnly, _Symbol, InpExecMagic);
+      FillExecParams(g_xp);
+      g_xp.gateway = g_exec_real ? GBE_GW_REAL : GBE_GW_DRYRUN;
+      if(!g_exec.Init(g_xp))
+      {
+         Print("GoldBattleEngine: معاملات التنفيذ غير صالحة (max_open/timeout/dedup لا تقبل السالب)");
+         return INIT_PARAMETERS_INCORRECT;
+      }
+      g_fp_exec = ExecFingerprint(g_xp);
+      g_exec_state.SetName(InpExecStateFile);
+      if(InpExecPersistState)
+      {
+         long  lb = -1;
+         ulong id = 0;
+         ulong fp = 0;
+         if(g_exec_state.Load(lb, id, fp))
+         {
+            if(fp == g_fp_exec)
+            {
+               g_exec.SeedRestart(lb, id);
+               PrintFormat("[EXEC] restart state loaded | floor bar=%I64d | identity=%s | exec config=%s",
+                           lb, GBE_Hex64(id), GBE_Hex64(fp));
+            }
+            else
+            {
+               PrintFormat("[EXEC] restart state ignored: written by another configuration (file=%s, now=%s)",
+                           GBE_Hex64(fp), GBE_Hex64(g_fp_exec));
+            }
+         }
+         else
+            Print("[EXEC] restart state: none (fresh session; the floor is unseeded)");
+      }
+      else
+         Print("[EXEC] restart state: persistence off (InpExecPersistState=false; the floor is unseeded)");
+      g_exec_on = true;
+   }
+
    // بصمة التكوين. عند إطفاء الكواشف تُمرَّر نوافذ وعتبات صفرية (لا يطابقها أي تكوين صالح).
    // مدخلات المحلّل ليست جزءاً منها عمداً: هي لا تغيّر الأحداث المسجّلة.
    {
@@ -776,7 +1224,7 @@ int OnInit()
    g_probe_data.Init("DataUpdate", InpProfile);
    g_probe_bar.Init("NewBarPipeline", InpProfile);
 
-   PrintFormat("GoldBattleEngine v1.19 (phase 5) | mode=%d | %s | log=%s | profile=%s | detect=%s | config=%s",
+   PrintFormat("GoldBattleEngine v1.20 (phase 6) | mode=%d | %s | log=%s | profile=%s | detect=%s | config=%s",
                (int)g_mode, _Symbol, InpLogEvents ? "on" : "off", InpProfile ? "on" : "off",
                g_detect ? "on" : "off", GBE_Hex64(g_fp));
    if(g_ctrl_on)
@@ -790,6 +1238,22 @@ int OnInit()
                   GBE_DECISION_LOGIC_VERSION, DecPolicyName(InpDecBrokenPolicy), DecPolicyName(InpDecUnbrokenPolicy),
                   InpDecRequireControl ? "veto(AGREE)" : "ignored", InpDecMinStoryEvents, InpDecMaxCandidates,
                   InpDecCooldownBars, GBE_Hex64(g_fp_dec));
+   if(g_risk_on)
+      PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | margin_pct=%.4f | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d | risk config=%s",
+                  GBE_RISK_LOGIC_VERSION, g_rp.volume_lots, g_rp.sl_points, g_rp.tp_points, g_rp.max_risk_money,
+                  (g_rp.max_open_risk_money > 0.0) ? "on" : "off", g_rp.max_positions, g_rp.max_margin_pct,
+                  g_rp.dup_window_bars, g_rp.cooldown_bars,
+                  g_spec.point, g_spec.tick_size, g_spec.tick_value, g_spec.stops_level,
+                  g_acct.equity, g_acct.open_positions, g_acct.open_risk_money, g_acct.open_risk_unknown,
+                  GBE_Hex64(g_fp_risk));
+   if(g_exec_on)
+      PrintFormat("[EXEC] enabled | exec v=%d | requested_mode=%s | gateway=%s | send=%s | release_lock=%s | allow_real_send=%s | demo_only=%s | kill_switch=%s | max_open=%d | timeout=%d bars | dedup=%d bars | exec config=%s",
+                  GBE_EXEC_LOGIC_VERSION, EnumToString(g_mode), GwName(g_xp.gateway),
+                  g_exec_real ? "YES" : "NO (no gateway can send)",
+                  InpExecReleaseLock ? "ON" : "OFF", InpExecAllowRealSend ? "on" : "off",
+                  InpExecDemoOnly ? "yes" : "no", InpExecKillSwitch ? "ON" : "off",
+                  g_xp.max_open, g_xp.timeout_bars, g_xp.dedup_bars, GBE_Hex64(g_fp_exec));
+
    return INIT_SUCCEEDED;
 }
 
@@ -843,17 +1307,48 @@ void OnTick()
 
          // Decision: بعد أحداث الشمعة وبعد OnBar للمحلّل، مرة واحدة لكل شمعة.
          // يقرأ نتيجتي Story وControl فقط، ولا يكتب في السجل ولا يسحب معرّفات.
+         DecisionResult dr_dec;
+         dr_dec.Reset();
          if(g_dec_on)
          {
             cr_dec = g_control.Result();
             g_decision.OnBar(r.time, g_story, cr_dec);
+            dr_dec = g_decision.Result();
             if(InpDecLogEveryBar)
             {
-               const DecisionResult dr = g_decision.Result();
                PrintFormat("[DECISION] bar=%s dir=%s reason=%s setups=%I64d",
-                           TimeToString(dr.bar_time, TIME_DATE|TIME_MINUTES), DecName(dr.decision),
-                           DecReasonName(dr.reason), g_decision.Setups());
+                           TimeToString(dr_dec.bar_time, TIME_DATE|TIME_MINUTES), DecName(dr_dec.decision),
+                           DecReasonName(dr_dec.reason), g_decision.Setups());
             }
+         }
+
+         // Risk: بعد قرار الشمعة، مرة واحدة، بنفس اللقطة المجمّدة (لا قراءة منصّة على هذا المسار).
+         RiskResult rr_dec;
+         rr_dec.Reset();
+         if(g_risk_on)
+         {
+            RiskRequest rq;
+            FillRiskRequest(dr_dec, rq);
+            g_risk.Evaluate(rq, g_spec, g_acct);
+            rr_dec = g_risk.Result();
+            if(InpRiskLogEveryBar)
+               PrintFormat("[RISK] bar=%s approved=%s reason=%s dir=%s volume=%.2f sl:%.3f risk=%.2f | approved_total=%I64d",
+                           TimeToString(rr_dec.bar_time, TIME_DATE|TIME_MINUTES),
+                           rr_dec.approved ? "YES" : "no", RiskReasonName(rr_dec.reason),
+                           DecName(rr_dec.direction), rr_dec.volume, rr_dec.sl_price, rr_dec.risk_money,
+                           g_risk.Approved());
+         }
+
+         // Executor: يستهلك RiskResult فقط، ولا يعيد تقييم المخاطرة أبداً.
+         if(g_exec_on)
+         {
+            if(g_exec_real) g_exec.OnBar(rr_dec, g_gw_real, g_sym_hash);
+            else            g_exec.OnBar(rr_dec, g_gw_mock, g_sym_hash);
+            if(InpExecLogEveryBar)
+               PrintFormat("[EXEC] bar=%s reason=%s intents=%I64d filled=%I64d rejected=%I64d open=%d",
+                           TimeToString(r.time, TIME_DATE|TIME_MINUTES), ExecReasonName(g_exec.LastReason()),
+                           g_exec.Intents(), g_exec.Filled(), g_exec.Rejected(),
+                           g_exec_real ? g_gw_real.OpenCount() : g_gw_mock.OpenCount());
          }
 
          g_atr.Update(r.high, r.low, r.close);
@@ -866,6 +1361,18 @@ void OnTick()
    }
 
    g_probe_tick.End();
+}
+
+// توجيه إشعارات الوسيط إلى المحرّك: تحويل الحالة فقط، بلا إعادة إرسال.
+void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
+{
+   if(!g_exec_on) return;
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD &&
+      trans.type != TRADE_TRANSACTION_ORDER_ADD &&
+      trans.type != TRADE_TRANSACTION_ORDER_UPDATE &&
+      trans.type != TRADE_TRANSACTION_ORDER_DELETE) return;
+   g_txn_seen++;
+   g_exec.OnTradeResult(trans.order, (uint)result.retcode, result.price);
 }
 
 void OnDeinit(const int reason)
@@ -932,5 +1439,42 @@ void OnDeinit(const int reason)
                   DecReasonName(dr.reason), EvidenceStr(dr), GBE_Hex64(g_decision.Fp()));
       ReplayDecisionCheck();
    }
+   if(g_risk_on)
+   {
+      const RiskResult rr = g_risk.Result();
+      PrintFormat("[RISK] bars=%I64d | approved=%I64d | rejected=%I64d | last=bar:%s tf:%s kind:%s dir:%s volume=%.2f sl:%.3f tp:%.3f risk=%.2f (%.4f%%) | reason=%s | fp=%s",
+                  g_risk.Bars(), g_risk.Approved(), g_risk.Rejected(),
+                  (rr.bar_time != 0) ? TimeToString(rr.bar_time, TIME_DATE|TIME_MINUTES) : "-",
+                  EnumToString(rr.tf), KindName(rr.kind), DecName(rr.direction),
+                  rr.volume, rr.sl_price, rr.tp_price, rr.risk_money, rr.risk_pct * 100.0,
+                  RiskReasonName(rr.reason), GBE_Hex64(g_risk.Fp()));
+   }
+   if(g_exec_on)
+   {
+      Transaction tx;
+      tx.Reset();
+      const bool has = g_exec.JournalAt(0, tx);
+      PrintFormat("[EXEC] bars=%I64d | intents=%I64d | filled=%I64d | partial=%I64d | rejected=%I64d | expired=%I64d | unknown=%I64d | open=%d | last=ticket:%I64u state:%s retcode:%u reason:%s | txn_seen=%I64d | fp=%s",
+                  g_exec.Bars(), g_exec.Intents(), g_exec.Filled(), g_exec.Partial(), g_exec.Rejected(),
+                  g_exec.Expired(), g_exec.Unknown(),
+                  g_exec_real ? g_gw_real.OpenCount() : g_gw_mock.OpenCount(),
+                  has ? tx.ticket : (ulong)0,
+                  has ? TxnStateName(tx.state) : "NONE",
+                  has ? tx.retcode : (uint)0,
+                  ExecReasonName(g_exec.LastReason()), g_txn_seen, GBE_Hex64(g_exec.Fp()));
+   }
+   if(g_exec_on && InpExecPersistState)
+   {
+      Transaction tx;
+      tx.Reset();
+      const bool has = g_exec.JournalAt(0, tx);
+      const long lb = g_exec.Bars() - 1;
+      const ulong id = has ? tx.identity : (ulong)0;
+      if(g_exec_state.Save(lb, id, g_fp_exec))
+         PrintFormat("[EXEC] restart state saved | floor bar=%I64d | identity=%s | file=%s", lb, GBE_Hex64(id), InpExecStateFile);
+      else
+         PrintFormat("[EXEC] restart state NOT saved (file=%s, err=%d)", InpExecStateFile, GetLastError());
+   }
+   ReplayRiskExecCheck();
    g_store.Close();
 }
