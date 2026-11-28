@@ -4,6 +4,7 @@
 - **Deliverable:** findings only. **No fix is applied in this document, and no `.mq5`/`.mqh` file is touched by this stage.**
 - **Reviewer status:** I cannot run MetaEditor or the Strategy Tester. **Nothing in this document has been compiled or run by me.** Every statement below is read from source, with file and line. Statements that are inference from source are marked `INFERENCE`. All test counts, run results and baselines are the owner's, and are treated as *owner-reported, unverified by me*.
 - **Files read (all of them):** `GoldBattleEngine.mq5`, `Core/{Types, Performance, DataManager, ConfigFingerprint}.mqh`, `DataStructures/{RingBuffer, PriceDeque, EventStore, ZoneIndex, SlidingWindow}.mqh`, `Analysis/VolatilityAnalyzer.mqh`, `Intelligence/{MarketStateMachine, BattleCommon, BattleDetectors, LevelBook, LevelSync, BattleTracker, ControlAnalyzer}.mqh`, `Tests/{TestFramework.mqh, TestStructures, TestPerformance, TestPhase2, TestFingerprint, TestLevels, TestPhase3, TestRejection, TestControl}(.mq5)`.
+- **Revision 2** (same stage, same branch, same PR): adds §2.1 (all 16 hard rules as numbered in the restated brief), §2.2 (log-line inventory + F7 dependency map), §3.5 (correctness detail audit: off-by-one, double comparisons, struct layout) and §5.1 (the five open items assessed, including the 32-id limit and the v1 archival).
 
 ---
 
@@ -55,6 +56,73 @@
 | Return structs by value, `CFingerprint` signatures, `Value()` returns `ulong` | **PASS** | `ControlResult Result() const` returns by value (`ControlAnalyzer.mqh:292`), `Battle At(...)` writes through a reference (`BattleTracker.mqh:150-155`), `CFingerprint::AddInt(const string, long)` / `AddDouble(const string, double)` (`ConfigFingerprint.mqh:48,52`), `Value()` returns `ulong` (`:63`). |
 | Clean source (no Markdown/prose inside `.mq5`/`.mqh`) | **PASS** | All non-code text is in `//` comments. |
 | EA delivered as full-file replacement, every changed line listed | **N/A this stage** | No EA change in Stage A. |
+
+---
+
+### 2.1 Hard-rule matrix — all 16 rules as numbered in the brief
+
+| Rule | Verdict | Evidence | Finding |
+|---|---|---|---|
+| 1. No dynamic allocation in the per-tick/per-bar path | PASS | Every `new`/`ArrayResize` is in `Init()` (table above). `CControlAnalyzer::Recompute` allocates but is referenced only by `Tests/TestControl.mq5:382,400,410`, never by the EA. | L-13 |
+| 2. Only `CMarketData` calls `CopyRates` | PASS | `DataManager.mqh:21` (`Load`) and `:54` (catch-up); two call sites in the whole repository. | — |
+| 3. Never mix market analysis with trade execution | PASS | Zero trade/account API references (section 7). | — |
+| 4. Timestamp + unique id + source per event; decisions reproducible from events + fingerprint | PASS with known gaps | `Record()` `mq5:149-165`; every emitter sets `id`/`time`/`source`. Reproducibility gaps are all in the plumbing, not in the events: ids are file-local (L-02), Control is session-local (M-01), warm-up is unrecorded (M-02). | L-02, M-01, M-02 |
+| 5. Unit test per algorithm; no multithreading; benchmark before optimizing | **PARTIAL** | The data layer has no unit test (H-01). No thread/timer/async primitive exists. Benchmarks cover `CRingBuffer` and `CMonotonicDeque` only (`TestPerformance.mq5`), not the bar pipeline (section 6). | H-01 |
+| 6. XAUUSD-only guard stays | PASS | `mq5:304-308`, prefix must sit at position 0. | — |
+| 7. Top-down timeframe order; levels from all timeframes | PASS | `LevelBook.mqh:59-72` emits D1→M5, resistance then support; `BattleTracker.mqh:167` consumes `lv[]` in that order. | — |
+| 8. No invented thresholds/weights/limits; every tunable an input; risk/exec defaults make trading impossible | PASS for what exists | All inputs are declarations (`mq5:23-59`); detector defaults labelled technical (`mq5:31`), Control values labelled uncalibrated and echoed as such (`mq5:45-46`, `:438`). No risk/execution layer exists yet, so that half of the rule has nothing to violate — it becomes checkable in Stages D/E. | — |
+| 9. Enum values append-only; never change `Types.mqh` layout or `sizeof(MarketEvent)` | PASS | `Types.mqh:16-27`: values 0-8, contiguous, 7/8 appended last. Layout is enforced at runtime through `sizeof` (`EventStore.mqh:63,84`). The failure mode if it *is* changed is not auto-archive but `INIT_FAILED` — see L-16. | L-16 |
+| 10. Each new layer gets its own logic version and its own `CFingerprint`, never entering `EFAAEAF1CE71C0B0` / `6F32040EB3005BAE` | PASS so far — and this is the pattern Stage B must copy | Control is the only precedent: `GBE_CONTROL_LOGIC_VERSION 2` (`ControlAnalyzer.mqh:54`), `ControlFingerprint()` (`mq5:129-146`) printed in `[CONTROL] enabled` (`mq5:438`), and deliberately excluded from the event fingerprint (comment `mq5:126-128`; the event fingerprint at `mq5:385-400` reads only detector inputs, `ConfigFingerprint.mqh:69-99`). | — |
+| 11. Existing log lines byte-identical, plain text, no JSON | PASS | Full inventory in §2.2. | — |
+| 12. Per bar: the bar's events first, then `OnBar()` exactly once; replay from `g_store_start`, bar by bar | PASS | `mq5:470-486` (record → feed → `OnBar`), `mq5:244-260` (replay keyed on `NEW_BAR`). | — |
+| 13. Warnings are errors; MQL5 pitfalls; list every program that needs an F7 | Complies in code; the rebuild map is in §2.2 | Struct-by-value and `CFingerprint` signatures already correct (section 2). | — |
+| 14. Clean source; EA delivered as a full-file replacement with every changed line listed | PASS for source; the full-file rule starts with Stage B | Section 2. | — |
+| 15. Read before editing; real identifiers; state every assumption about unread code | Complied | Every claim carries a file:line. The one assumption I cannot settle from source alone is A-2 (whether the tester's first `CopyRates` returns pre-range bars). | A-2 |
+| 16. No extra work | Complied | This revision adds only what the restated coverage list names. | — |
+
+### 2.2 Log-line inventory (rule 11) and the F7 dependency map (rule 13)
+
+**The log lines you verify against.** Stage B may add lines; it must not edit these:
+
+| Line | Location | Value it carries |
+|---|---|---|
+| `GoldBattleEngine v1.17 (phase 3) \| mode=… \| … \| config=…` | `mq5:434-436` | version, mode, flags, event fingerprint `EFAAEAF1CE71C0B0` |
+| `[STORE] <file> \| config=… \| records=…` | `mq5:420` | file, fingerprint, record count |
+| `[STORE] config changed (old=…) -> old file archived as … \| new file started` | `mq5:417-418` | the archival event (assessed in O-5) |
+| `[CONTROL] enabled \| window=… \| ctrl config=… \| threshold=… hysteresis=…` | `mq5:438-439` | ctrl fingerprint `6F32040EB3005BAE` |
+| `[WARMUP] bars=… \| ATR ready=… \| active battles=…` | `mq5:199-200` | warm-up depth and surviving battles (question A-3) |
+| `[BATTLE] attacks=… \| defenses=… \| breaks=… \| rejections=… \| active=… \| evicted=… \| event overflow=…` | `mq5:509-511` | 3822 / 1757 / 2146 / 801 |
+| `[BATTLE] lifecycle: created=… \| expired=… \| … \| after warm-up: … \| END events logged: … \| …` | `mq5:525-527` | 3339 / 3339 / 0 / 0, 3077 / 0, MATCH |
+| `[CONTROL] score=… \| control=… \| in window=… \| ids carried=… (first..last …) \| fed=… \| flips=… \| skipped=… \| overflow=…` | `mq5:532-534` | 0.4067 / BUYERS / 26 / 8526 / 362 / 0 |
+| `[CONTROL] per-tf (diagnostic only): …` | `mq5:536-538` | per-timeframe diagnostics (no baseline value) |
+| `[CONTROL] replay from store: MATCH …` (or `MISMATCH …`, or `skipped …`) | `mq5:221,226,234,293,296` | the 75 884-record replay |
+| `[STATE] ATR… \| market state=… \| bars=… \| events logged=… \| store failures=…` | `mq5:505-506` | `market state=0` always today (M-05) |
+| `[PROBE] …` | `Performance.mqh:46` | wall-clock timing — **never** use it as a verification value; it changes every run |
+
+**The F7 map.** MQL5 does not rebuild a program when an included `.mqh` changes, so this is the rebuild list per header (transitive includes included):
+
+| Header changed | Programs that need an F7 |
+|---|---|
+| `Core/Types.mqh` | EA + all 8 test programs |
+| `Core/Performance.mqh` | EA, TestPerformance, TestLevels |
+| `Core/DataManager.mqh` | EA, TestLevels |
+| `Core/ConfigFingerprint.mqh` | EA, TestFingerprint |
+| `DataStructures/RingBuffer.mqh` | EA, TestStructures, TestPerformance, TestPhase2, TestLevels |
+| `DataStructures/PriceDeque.mqh` | EA, TestStructures, TestPerformance, TestLevels, TestPhase3 |
+| `DataStructures/EventStore.mqh` | EA, TestPhase2, TestFingerprint, TestLevels |
+| `DataStructures/ZoneIndex.mqh` | TestPhase2 |
+| `DataStructures/SlidingWindow.mqh` | TestPhase2 |
+| `Analysis/VolatilityAnalyzer.mqh` | EA, TestPhase2, TestLevels |
+| `Intelligence/MarketStateMachine.mqh` | EA, TestPhase2 |
+| `Intelligence/BattleCommon.mqh` | EA, TestPhase3, TestRejection, TestLevels |
+| `Intelligence/BattleDetectors.mqh` | EA, TestPhase3, TestRejection, TestLevels |
+| `Intelligence/LevelBook.mqh` | EA, TestPhase3, TestLevels |
+| `Intelligence/LevelSync.mqh` | EA, TestLevels |
+| `Intelligence/BattleTracker.mqh` | EA, TestPhase3, TestRejection, TestLevels |
+| `Intelligence/ControlAnalyzer.mqh` | EA, TestControl |
+| `Tests/TestFramework.mqh` | TestStructures, TestPhase2, TestFingerprint, TestLevels, TestPhase3, TestRejection, TestControl |
+
+Two facts this table makes explicit: `Tests/TestPerformance.mq5` includes neither `TestFramework.mqh` nor any `CHECK`, so it is a benchmark script rather than one of the assertion programs and contributes nothing to the 1172 total; and **Stage B needs an F7 only on the EA and on the new TestStory**, provided it touches no existing header — which the brief already forbids.
 
 ---
 
@@ -110,6 +178,7 @@ Residual risk: I cannot compile, so "no blocker" means *no blocker visible in so
 **M-03 — `TestIncrementalVsRecompute` is its own oracle and asserts an equality that is not true in general.**
 `Tests/TestControl.mq5:351-412`. Two problems: (a) the reference implementation lives inside the class under test (`CControlAnalyzer::Recompute`, `ControlAnalyzer.mqh:306-367`), so a shared misreading of the spec passes both sides; (b) `CHECK(r_inc.control == r_br.control)` (`:402`) compares a hysteresis-driven state machine with a one-step classification. The source itself documents that these agree only when history does not matter (`ControlAnalyzer.mqh:300-305`). With `threshold 0.10 / hysteresis 0.05`, a score that stays between 0.05 and 0.15 while the state is already `BUYERS` makes the incremental side `BUYERS` and the recompute side `CONTESTED` — the test then fails for a legitimate reason. It passes today only because this particular LCG stream never lands in that band, so the test is fragile and its name promises more than it checks.
 *Proposed fix (not applied):* move the reference implementation into the test file (an independent double loop over the window), compare `score`/`event_count`/`window_start`/`first_id`/`last_id`/ids/per-tf there, and test classification separately with hand-computed state sequences (the `TestHysteresis` style already present).
+The same "name promises more than it checks" weakness appears in `TestRejection::TestRandomWalk` (`Tests/TestRejection.mq5:319-349`): it can only assert that the events it *did* receive alternate (Break↔Rejection), so a level that vanishes with no event at all (H-04) passes silently, and `nb1 - nr1 <= 4` encodes the four-level fixture rather than a property of the algorithm. That is exactly why H-04 needs a measurement rather than a stronger assertion.
 
 **M-04 — `strength` means three different things depending on the event type, and Control sums them.**
 `BattleDetectors.mqh:26` Attack strength = whole candle range / ATR; `:60` Defense strength = tail / ATR; `BattleTracker.mqh:209,219` Break/Rejection strength = |close − level| / ATR. Control multiplies all four by type and timeframe weights and sums (`ControlAnalyzer.mqh:229-231`), so a `Defense` of 0.75 and an `Attack` of 1.0 are not the same physical quantity, and the score inherits that mixture. Nothing is wrong numerically, but any later calibration will be fitting a blend of incomparable units.
@@ -131,6 +200,10 @@ The baseline `skipped=0` is currently the only evidence that no END event reache
 `DataManager.mqh:48` (`if(!m_ready) { Load(); return 0; }`) is the only reason the tick that performs warm-up also reports `nb == 0`, so the freshly warmed-up bars are not processed a second time by the live loop (`mq5:457-461`). If anyone ever changes `Update()` to return the bars it just loaded, every bar of the warm-up window is processed twice on that tick — invisible in the log, visible in the counters. This is a latent bug, not a live one.
 *Proposed fix (not applied):* make it explicit — a `bool warmed_this_tick` or an early `return` after `WarmUp()` in `OnTick`, so correctness does not depend on a return value two classes away. Pairs with H-01.
 
+**M-09 — Control's evidence is truncated to the 32 most recent ids, and the baseline is one wider window away from hitting it.**
+`GBE_CONTROL_MAX_IDS` is 32 (`ControlAnalyzer.mqh:49`); `Result().ids[]` is filled from the newest event backwards and then reversed (`:277-288`), so it carries the **32 most recent** contributors, while `first_id`/`last_id` (`:270-271`) span the whole window and `event_count` is exact. Your baseline has `in window = 26`, so nothing is truncated today. Stage C must attach "evidence ids" to every decision, so it has to decide *before* coding whether `(first_id, last_id, event_count)` is a sufficient evidence span or whether the limit must be raised — and raising it is a change to a **closed** file, so it can only happen with your explicit authorisation. `Recompute` truncates identically (`:357-358`), so the replay `MATCH` is unaffected either way.
+*Proposed fix (not applied):* none in this stage; the decision belongs in `docs/DESIGN_decision.md` as a lettered question. Cross-referenced as O-4 in §5.1.
+
 ### 3.4 LOW
 
 | ID | Finding | Evidence | Proposed fix |
@@ -149,6 +222,17 @@ The baseline `skipped=0` is currently the only evidence that no END event reache
 | L-12 | `TestPhase3::TestTrackerTopDownOrder` packs three unrelated checks (top-down order, ATR guard, eviction + overflow) under one name, so a failure does not say which rule broke. | `TestPhase3.mq5:372-421` | Split into `TestTopDownOrder`, `TestCapacityEviction`, `TestOutOverflow`. No assertion change. |
 | L-13 | `CControlAnalyzer::Recompute` is a test/diagnostic oracle that allocates (`ArrayResize`) and lives in the production class. No production path calls it, so the "no allocation" rule holds, but the boundary is worth making explicit. | `ControlAnalyzer.mqh:306-367` | Move it into the test file (also fixes the self-oracle half of M-03). |
 | L-14 | `#property strict` exists only in `ConfigFingerprint.mqh` (a legacy MQL4 directive); other files omit it. No effect in MQL5, but inconsistent. | `ConfigFingerprint.mqh:1` | Optional cleanup. |
+| L-15 | The replay comparison uses exact `!=` on `score` and `score_tf`, so `MATCH` means bit-identical floating-point results, with no tolerance and no magnitude printed on failure. | `mq5:267,280` | Compare doubles with a tolerance (e.g. `1e-12`) and print the delta on MISMATCH; keep exact comparison for the integer/long counters. Do not change the line until you approve, because it is your verification interface. |
+| L-16 | A change to `MarketEvent`'s layout makes the EA refuse to start (`rec != sizeof` → `Fail()` → `INIT_FAILED`) instead of archiving the old file; the message shown is the generic "corrupt or foreign file" text. | `EventStore.mqh:63,84`; `mq5:407-411` | Either accept it (rule 9 forbids the change) or make the size mismatch a distinct, explicit error message. Documentation-level fix only. |
+| L-17 | The v1 archive name embeds `TimeLocal()` (non-deterministic) and the archival is one-shot per fingerprint change; nothing in the log states which archived file corresponds to which old run other than the name itself. | `EventStore.mqh:113-150`; `mq5:415-419` | Keep as-is; document the archive pattern in `docs/ARCHITECTURE.md` in Stage F. |
+
+### 3.5 Correctness detail audit (the four checks the brief names, other than bounds)
+
+- **Off-by-one.** Verified by hand: the Control bar stamp (`OnEvent` stamps `m_bar + 1`, eviction boundary `cur − window_bars`; `OnBar` advances `m_bar` then evicts `< m_bar − window_bars`) matches `Recompute`'s half-open window `(now − window_bars, now]` exactly — no defect. Tracker expiry fires on the `expire_bars`-th untouched bar (`idle >= expire_bars`, `BattleTracker.mqh:229`), matching `TestTrackerExpiry`'s hand-computed 3-bar case. `LevelSync` breaks on the first bar not yet closed at `T` (`LevelSync.mqh:31-32`), correct because the scan runs oldest→newest. The `ZoneIndex::Add` shift, the carried-id reversal and both ring indices are all in range by construction.
+- **Double comparisons.** The only exact comparisons on doubles in production logic are `mq5:267` (`a.score != b.score`) and `:280` (`score_tf[k]`), plus the intentional `1e-12` guards in `ControlAnalyzer.mqh:246,275` and the `GBE_EPS` level match. The replay comparison is deliberately strict, which makes `MATCH` a *bit-identical* claim: it holds today only because the replay feeds the same events in the same order into the same class. A single change of summation order (or a compiler-level difference) would print `MISMATCH` with no tolerance and no magnitude to debug. Recorded as **L-15**; not changed, because that line is part of your verification interface.
+- **Uninitialised fields.** Audited every local and struct on the hot path: `MqlRates r` in `GBE_SyncLevels` (`LevelSync.mqh:11`) is only read through a short-circuited `f.Bar(mid, r) && …`; `MarketEvent last` (`mq5:424-425`) is only read after a successful `Read`; the tick-loop events are `Reset()` before use (`mq5:466-467`); `Battle b` is always written by `At()`; `ControlResult` is `Reset()` before any partial fill (`Recompute`, `ControlAnalyzer.mqh:330`); every `GBE_ControlPoint` field is assigned in `OnEvent` (`:225-230`). No defect found.
+- **Struct layout / `sizeof`.** `MarketEvent`'s size is written into the file header and re-checked on open (`EventStore.mqh:63,84`). If the layout ever changes, `rec != sizeof` → `Fail()` → `OpenWithFingerprint` returns false → `INIT_FAILED` with the "corrupt or foreign file" message (`mq5:407-411`): the EA refuses to start instead of archiving and moving on. Rule 9 forbids the change anyway; **L-16** records the failure mode so it is not debugged as file corruption.
+- Array bounds and id-generator consistency are covered in §3.1 and §4.
 
 ---
 
@@ -189,6 +273,16 @@ Therefore `breaks − rejections` is **not** a count of anonymous disappearances
 What Stage B will add: the four end classes (`expired_unbroken`, `expired_broken`, `evicted_unbroken`, `evicted_broken`). `expired_broken` is the direct measurement of "levels vanished after a break", and it is the first number that separates a break that was later rejected (already counted by `rejections`) from a break that simply ceased to be touched (H-03/H-04). Until that number exists, the gap stays open and I recommend saying so in the PR rather than adopting either explanation.
 
 **Prediction (UNVERIFIED):** `expired_broken > 0` and plausibly of the same order as 1345 minus re-breaks; the exact split is not predictable from the aggregates. This must be measured, not assumed.
+
+### 5.1 The other open items — assessed only, nothing applied
+
+| ID | Item | Assessment |
+|---|---|---|
+| O-1 | `MarketStateMachine` is not wired to battle events | Real but inert: `mq5:489` feeds it only `NEW_BAR`, no default rule matches it, so `[STATE] … market state=0` is structural, not a measurement. Its rules are placeholders. Deciding whether Stage C consumes a market state — and whether the machine is fed `IsControlEvent` events instead — belongs to the Stage C design, not here. (M-05) |
+| O-2 | `ZoneIndex` is not used as a second level source | It is the only fully tested structure with no production consumer (`DataStructures/ZoneIndex.mqh`, tested in `TestPhase2.mq5`). Adding zones as levels changes the emitted event stream, hence `GBE_DETECTOR_LOGIC_VERSION` and the `EFAAEAF1CE71C0B0` baseline — it cannot be slipped in with another stage. Entry condition: a measured need (H-03/H-04 churn) **plus** a new detector logic version. (L-07) |
+| O-3 | Breaks − Rejections = 1345 | Section 5: enumerable mechanisms, no proof yet; Stage B's `expired_broken` is the first measurement that separates them. |
+| O-4 | Control carries only the last 32 ids (M-09) | Confirmed and more specific than "32 ids": `GBE_CONTROL_MAX_IDS 32` (`ControlAnalyzer.mqh:49`), filled newest-first then reversed (`:277-288`), so `ids[]` holds the **32 most recent** contributing events (oldest of those first), while `first_id`/`last_id` (`:270-271`) span the whole window. Your baseline has `in window = 26`, so nothing is truncated today. Consequence for Stage C: when `event_count > 32`, a decision cannot enumerate every contributing event; it must either treat `(first_id, last_id, event_count)` as the evidence span, or the constant must be raised — and that is a change to a **closed** file, so it needs your explicit authorisation before it can even be proposed. `Recompute` reproduces the same truncation (`:357-358`), so the replay `MATCH` is unaffected. Recorded as **M-09**. |
+| O-5 | The live event file is v1 and gets archived on first run | Confirmed and by design: `OpenWithFingerprint` moves any file whose fingerprint differs — including every v1 file, which has none — aside (`EventStore.mqh:165-181`, name built at `:113-150`) and starts a new v2 file; the EA prints `[STORE] config changed (old=v1 (legacy, no fingerprint)) -> old file archived as …` (`mq5:415-419`). Consequences: older live data survives under a new name (good), the archived name is stamped with `TimeLocal()` and therefore non-deterministic, and any external tool that hardcodes `GBE_events_XAUUSD.bin` must be taught the archive pattern. No action proposed. Recorded as **L-17**. |
 
 ---
 
@@ -272,9 +366,9 @@ Two caveats that matter for Stage B design (not discrepancies, but they constrai
 3. **H-02** but *measurement first*: add the `[DATA] late frames` counter, run, and only then decide about the retry.
 4. **M-03 / L-13**: move the Control oracle into the test file and stop comparing hysteresis-driven `control` against a one-step classification. Test-only change; no fingerprint moves.
 5. **M-06**: add the `IsControlEvent` truth table and the "END never reaches Control" test — Stage B's `skipped = 0` requirement deserves a test, not only a log line.
-6. **Stage B** as specified (Story Engine), unchanged by this review, with the addition of A-2/A-3 cross-checks.
+6. **Stage B** as specified (Story Engine), unchanged by this review, with the addition of A-2/A-3 cross-checks. M-09 (the 32-id evidence span) is an input to the Stage C design, not a fix: Control is closed.
 7. **H-03 / H-04**: only after Stage B's four end classes are measured, as their own stage with a `GBE_DETECTOR_LOGIC_VERSION` bump.
 8. **M-01 / M-02** (session continuity, warm-up logging) when live operation becomes real, before Stage F.
-9. **L-01 … L-14** as hygiene, in batches, never mixed with a logic change.
+9. **L-01 … L-17** as hygiene, in batches, never mixed with a logic change.
 
 Closing statement, in line with your own rule: everything above is engineering. None of it says anything about profitability, and the Control score has no trading meaning until it is calibrated (weights 1.0, threshold 0.20, hysteresis 0.05 are placeholders).
