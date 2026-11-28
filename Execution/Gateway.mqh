@@ -2,15 +2,14 @@
 //| Gateway.mqh                                                      |
 //| GoldBattleEngine - Stage E (execution layer): order gateways.     |
 //|                                                                  |
-//| There is NO OrderSend / CTrade call anywhere in this repository.  |
-//| Two gateways exist:                                              |
+//| Three gateways exist:                                            |
 //|   CDryRunGateway - in-memory only: records the intent, issues a   |
 //|                    sequential ticket, fills at the intent price.  |
 //|   CLiveGateway   - declared, deliberately not implemented: it     |
 //|                    refuses every submission and says so once.     |
-//|                                                                  |
-//| Sending real broker orders is a separate authorization and a      |
-//| separate review; until then the refusal IS the feature.           |
+//|   CRealGateway   - the platform gateway (RealGateway.mqh), behind |
+//|                    a release lock + an owner switch + demo-only   |
+//|                    defaults. The ONLY OrderSend in the repo.      |
 //+------------------------------------------------------------------+
 #ifndef GBE_GATEWAY_MQH
 #define GBE_GATEWAY_MQH
@@ -42,6 +41,10 @@ public:
       ack.reason = GBE_EXEC_R_GATEWAY_NOT_IMPLEMENTED;
       return false;
    }
+
+   // Platform readiness, no intent involved. The dry gateways have nothing to
+   // check; the real gateway answers with the first gate that would block.
+   virtual int    Preflight(string &detail) const { detail = ""; return GBE_EXEC_R_OK; }
 
    virtual int    OpenCount() const { return 0; }
    virtual int    Kind()      const { return GBE_GW_NONE; }

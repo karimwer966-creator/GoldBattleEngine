@@ -17,7 +17,7 @@
 #define GBE_EXEC_MAX_EVIDENCE  8
 #define GBE_EXEC_JOURNAL_CAP   64     // fixed journal capacity (diagnostic ring)
 #define GBE_EXEC_LEDGER_CAP    128    // fixed idempotency ledger (protection, not diagnostic)
-#define GBE_EXEC_MAX_REASONS   19
+#define GBE_EXEC_MAX_REASONS   20
 
 // Append-only: printed in the log and asserted in tests.
 enum ENUM_GBE_TXN_STATE
@@ -62,7 +62,8 @@ enum ENUM_GBE_EXEC_REASON
    GBE_EXEC_R_NOT_DEMO                = 15,   // demo-only restriction
    GBE_EXEC_R_SYMBOL_TRADE_DISABLED   = 16,
    GBE_EXEC_R_UNKNOWN_OUTCOME         = 17,   // never retried
-   GBE_EXEC_R_IDENTITY_REPLAY         = 18    // bar/identity already processed (restart guard)
+   GBE_EXEC_R_IDENTITY_REPLAY         = 18,   // bar/identity already processed (restart guard)
+   GBE_EXEC_R_PREFLIGHT_FAILED        = 19    // platform refused the order before sending (price/stops/volume/margin)
 };
 
 // What we ask a gateway for. No magic number, no order type, no slippage:

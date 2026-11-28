@@ -269,19 +269,32 @@ public:
       ack.Reset();
       if(!gw.Send(in, ack))
       {
-         const int why = (ack.reason == GBE_EXEC_R_OK) ? GBE_EXEC_R_GATEWAY_REFUSED : ack.reason;
-         m_rejected++;
-         m_last = Store(in, GBE_TXN_REJECTED, why, ack.ticket, 0.0, bar);
+         const int why0 = (ack.reason == GBE_EXEC_R_OK) ? GBE_EXEC_R_GATEWAY_REFUSED : ack.reason;
+         // A failure that is not a clean "no" (requote, timeout, connection) is an
+         // UNKNOWN outcome: recorded as such, never retried, never assumed cancelled.
+         ENUM_GBE_TXN_STATE stf = GBE_TXN_REJECTED;
+         if(ack.code != 0 && GBE_ExecStateFromRetcode((uint)ack.code) == GBE_TXN_UNKNOWN)
+            stf = GBE_TXN_UNKNOWN;
+         if(stf == GBE_TXN_UNKNOWN) { m_unknown++; }
+         else                       { m_rejected++; }
+         const int why = (stf == GBE_TXN_UNKNOWN) ? GBE_EXEC_R_UNKNOWN_OUTCOME : why0;
+         // A refused attempt is remembered too: a gateway that already saw this
+         // intent (a preflight refusal included) must never see it again.
+         m_ledger.Remember(in.identity, bar);
+         m_last = Store(in, stf, why, ack.ticket, 0.0, bar);
          EndBar(why);                                  // counts the reason and mixes the bar
          return;
       }
 
+      // The broker's own retcode decides the state whenever there is one; the
+      // gateway's fill price is only the fallback for gateways without retcodes.
       ENUM_GBE_TXN_STATE st = GBE_TXN_ACCEPTED;
-      if(ack.fill_price > 0.0)
-      {
-         st = GBE_TXN_FILLED;
-         m_filled++;
-      }
+      if(ack.code != 0)                    st = GBE_ExecStateFromRetcode((uint)ack.code);
+      else if(ack.fill_price > 0.0)        st = GBE_TXN_FILLED;
+      if(ack.ok && st == GBE_TXN_REJECTED) st = GBE_TXN_ACCEPTED;
+      if(st == GBE_TXN_FILLED)       m_filled++;
+      else if(st == GBE_TXN_PARTIAL) m_partial++;
+      else if(st == GBE_TXN_UNKNOWN) m_unknown++;
       m_ledger.Remember(in.identity, bar);      // protection survives a ring wrap
       m_last = Store(in, st, GBE_EXEC_R_OK, ack.ticket, ack.fill_price, bar);
       m_last_reason = GBE_EXEC_R_OK;

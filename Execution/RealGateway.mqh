@@ -1,14 +1,23 @@
 //+------------------------------------------------------------------+
 //| RealGateway.mqh                                                  |
-//| GoldBattleEngine - Stage F: the platform gateway, LOCKED.        |
+//| GoldBattleEngine - Stage F: the platform gateway.                |
 //|                                                                  |
-//| The code is complete and compiles, but it cannot send anything   |
-//| until three independent things are true:                         |
-//|   1. the release lock is ON  (InpExecReleaseLock)                |
-//|   2. the owner switch is ON  (InpExecAllowRealSend)              |
-//|   3. the account passes every platform check below              |
-//| In this candidate the lock is OFF, so every submission is        |
-//| refused with REAL_SEND_LOCKED and no order exists anywhere.      |
+//| It can send only when ALL of these are true:                     |
+//|   1. release lock ON      (InpExecReleaseLock)                   |
+//|   2. owner switch ON      (InpExecAllowRealSend)                 |
+//|   3. demo-only ON and the account is a DEMO account (default)    |
+//|   4. every platform gate below passes                            |
+//| With the shipped defaults (1 and 2 are false) every submission   |
+//| is refused with REAL_SEND_LOCKED and no order exists anywhere.   |
+//|                                                                  |
+//| Preflight before sending, always:                                |
+//|   - a market price exists (Ask for BUY, Bid for SELL)            |
+//|   - the volume is on the symbol grid and inside min/max          |
+//|   - SL/TP are on the correct side, far enough from the price     |
+//|     (SYMBOL_TRADE_STOPS_LEVEL) and normalized to the digits      |
+//|   - OrderCalcMargin succeeds and free margin covers the margin   |
+//|   - the filling mode is one the symbol actually supports         |
+//| Anything that fails is refused, never silently adjusted.         |
 //|                                                                  |
 //| There is no retry here on purpose: a retried order with an       |
 //| unknown server outcome is how accounts get double-filled.        |
@@ -26,26 +35,36 @@ private:
    bool   m_demo_only;
    string m_symbol;
    ulong  m_magic;
+   int    m_deviation_pts;    // owner input; 0 = no slippage tolerance
+   int    m_filling;          // 0 auto, 1 FOK, 2 IOC, 3 RETURN
    int    m_last_block;
+   string m_last_detail;
+   int    m_refusals;
 
-   // Every gate, in one place, pure reads only.
-   int GateReason() const
+   ENUM_ORDER_TYPE OrderTypeOf(const OrderIntent &in) const
    {
-      if(!m_release_lock)                            return GBE_EXEC_R_REAL_SEND_LOCKED;
-      if(!m_allow_real)                              return GBE_EXEC_R_REAL_SEND_LOCKED;
-      if(m_symbol == "")                             return GBE_EXEC_R_NOT_CONFIGURED;
-      if(m_magic == 0)                               return GBE_EXEC_R_NOT_CONFIGURED;
-      if(!(bool)TerminalInfoInteger(TERMINAL_CONNECTED))  return GBE_EXEC_R_TRADE_NOT_ALLOWED;
-      if(!(bool)MQLInfoInteger(MQL_TRADE_ALLOWED))        return GBE_EXEC_R_TRADE_NOT_ALLOWED;
-      if(!(bool)AccountInfoInteger(ACCOUNT_TRADE_ALLOWED)) return GBE_EXEC_R_TRADE_NOT_ALLOWED;
-      if(!(bool)AccountInfoInteger(ACCOUNT_TRADE_EXPERT))  return GBE_EXEC_R_TRADE_NOT_ALLOWED;
-      if(m_demo_only &&
-         (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
-         return GBE_EXEC_R_NOT_DEMO;
-      const long sm = SymbolInfoInteger(m_symbol, SYMBOL_TRADE_MODE);
-      if(sm == (long)SYMBOL_TRADE_MODE_DISABLED || sm == (long)SYMBOL_TRADE_MODE_CLOSEONLY)
-         return GBE_EXEC_R_SYMBOL_TRADE_DISABLED;
-      return GBE_EXEC_R_OK;
+      return (in.direction == GBE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   }
+
+   ENUM_ORDER_TYPE_FILLING FillingOf() const
+   {
+      if(m_filling == 1) return ORDER_FILLING_FOK;
+      if(m_filling == 2) return ORDER_FILLING_IOC;
+      if(m_filling == 3) return ORDER_FILLING_RETURN;
+      const long fm = SymbolInfoInteger(m_symbol, SYMBOL_FILLING_MODE);
+      if((fm & SYMBOL_FILLING_FOK) != 0) return ORDER_FILLING_FOK;
+      if((fm & SYMBOL_FILLING_IOC) != 0) return ORDER_FILLING_IOC;
+      return ORDER_FILLING_RETURN;
+   }
+
+   // One line per distinct refusal, so a demo run does not flood the log.
+   void Note(const string d, const int why)
+   {
+      m_last_block = why;
+      m_refusals++;
+      if(d == m_last_detail) return;
+      m_last_detail = d;
+      Print("[GW] refused before sending: ", d);
    }
 
 public:
@@ -56,7 +75,11 @@ public:
       m_demo_only    = true;
       m_symbol       = "";
       m_magic        = 0;
+      m_deviation_pts = 0;
+      m_filling      = 0;
       m_last_block   = GBE_EXEC_R_REAL_SEND_LOCKED;
+      m_last_detail  = "";
+      m_refusals     = 0;
    }
 
    void Config(const bool release_lock, const bool allow_real, const bool demo_only,
@@ -69,25 +92,201 @@ public:
       m_magic        = magic;
    }
 
+   void SetOrderOptions(const int deviation_points, const int filling)
+   {
+      m_deviation_pts = (deviation_points > 0) ? deviation_points : 0;
+      m_filling       = (filling >= 0 && filling <= 3) ? filling : 0;
+   }
+
    virtual int    Kind() const { return GBE_GW_REAL; }
    virtual string Name() const { return m_release_lock ? "real(released)" : "real(locked)"; }
    int    LastBlockReason() const { return m_last_block; }
-   bool   Locked() const { return !m_release_lock; }
+   string LastDetail()      const { return m_last_detail; }
+   int    Refusals()        const { return m_refusals; }
+   bool   Locked()          const { return !m_release_lock; }
+   bool   Allowed()         const { return m_allow_real; }
+   bool   DemoOnly()        const { return m_demo_only; }
+   ulong  Magic()           const { return m_magic; }
+   int    Deviation()       const { return m_deviation_pts; }
 
-   // Positions of the whole account: the strictest reading of the cap.
-   virtual int OpenCount() const { return (int)PositionsTotal(); }
+   // Account/symbol readiness only: this is what the EA prints at start-up so
+   // the operator can see, before any signal, whether a send would be allowed.
+   virtual int Preflight(string &detail) const
+   {
+      detail = "";
+      if(!m_release_lock)
+      {
+         detail = "release lock is OFF (InpExecReleaseLock=false)";
+         return GBE_EXEC_R_REAL_SEND_LOCKED;
+      }
+      if(!m_allow_real)
+      {
+         detail = "owner send switch is OFF (InpExecAllowRealSend=false)";
+         return GBE_EXEC_R_REAL_SEND_LOCKED;
+      }
+      if(m_symbol == "")  { detail = "symbol not configured";  return GBE_EXEC_R_NOT_CONFIGURED; }
+      if(m_magic == 0)    { detail = "magic is 0";             return GBE_EXEC_R_NOT_CONFIGURED; }
+
+      if(!(bool)TerminalInfoInteger(TERMINAL_CONNECTED))
+      {
+         detail = "terminal is not connected to the server";
+         return GBE_EXEC_R_TRADE_NOT_ALLOWED;
+      }
+      if(!(bool)MQLInfoInteger(MQL_TRADE_ALLOWED))
+      {
+         detail = "the EA is not allowed to trade (terminal / EA setting)";
+         return GBE_EXEC_R_TRADE_NOT_ALLOWED;
+      }
+      if(!(bool)AccountInfoInteger(ACCOUNT_TRADE_ALLOWED))
+      {
+         detail = "the account does not allow trading";
+         return GBE_EXEC_R_TRADE_NOT_ALLOWED;
+      }
+      if(!(bool)AccountInfoInteger(ACCOUNT_TRADE_EXPERT))
+      {
+         detail = "the server does not allow expert trading on this account";
+         return GBE_EXEC_R_TRADE_NOT_ALLOWED;
+      }
+      if(m_demo_only &&
+         (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
+      {
+         detail = "demo-only is ON and the account is NOT a demo account";
+         return GBE_EXEC_R_NOT_DEMO;
+      }
+
+      const long sm = SymbolInfoInteger(m_symbol, SYMBOL_TRADE_MODE);
+      if(sm == (long)SYMBOL_TRADE_MODE_DISABLED || sm == (long)SYMBOL_TRADE_MODE_CLOSEONLY)
+      {
+         detail = StringFormat("symbol trade mode is %I64d (disabled/close-only)", sm);
+         return GBE_EXEC_R_SYMBOL_TRADE_DISABLED;
+      }
+      if(!(bool)SymbolInfoInteger(m_symbol, SYMBOL_SELECT))
+      {
+         detail = "symbol is not in Market Watch";
+         return GBE_EXEC_R_SYMBOL_TRADE_DISABLED;
+      }
+      return GBE_EXEC_R_OK;
+   }
+
+   // Intent-specific checks. Pure reads, no send, no side effect on the intent.
+   int PreflightIntent(const OrderIntent &in, string &detail, double &market_price) const
+   {
+      detail = "";
+      market_price = 0.0;
+
+      const int base = Preflight(detail);
+      if(base != GBE_EXEC_R_OK) return base;
+
+      const ENUM_ORDER_TYPE type = OrderTypeOf(in);
+      market_price = SymbolInfoDouble(m_symbol, (type == ORDER_TYPE_BUY) ? SYMBOL_ASK : SYMBOL_BID);
+      if(!(market_price > 0.0))
+      {
+         detail = "no market price (Ask/Bid is zero)";
+         return GBE_EXEC_R_PREFLIGHT_FAILED;
+      }
+
+      const double vmin  = SymbolInfoDouble(m_symbol, SYMBOL_VOLUME_MIN);
+      const double vmax  = SymbolInfoDouble(m_symbol, SYMBOL_VOLUME_MAX);
+      const double vstep = SymbolInfoDouble(m_symbol, SYMBOL_VOLUME_STEP);
+      if(!(vstep > 0.0) || in.volume < vmin || in.volume > vmax)
+      {
+         detail = StringFormat("volume %.2f outside [%.2f..%.2f]", in.volume, vmin, vmax);
+         return GBE_EXEC_R_PREFLIGHT_FAILED;
+      }
+      const double steps = in.volume / vstep;
+      if(MathAbs(steps - MathRound(steps)) > 1e-7)
+      {
+         detail = StringFormat("volume %.2f is not a multiple of the step %.2f", in.volume, vstep);
+         return GBE_EXEC_R_PREFLIGHT_FAILED;
+      }
+
+      const int    digits = (int)SymbolInfoInteger(m_symbol, SYMBOL_DIGITS);
+      const double point  = SymbolInfoDouble(m_symbol, SYMBOL_POINT);
+      const double stops  = (double)SymbolInfoInteger(m_symbol, SYMBOL_TRADE_STOPS_LEVEL) * point;
+      const double sl = NormalizeDouble(in.sl_price, digits);
+      const double tp = (in.tp_price > 0.0) ? NormalizeDouble(in.tp_price, digits) : 0.0;
+      if(!(stops >= 0.0) || !(point > 0.0))
+      {
+         detail = "symbol point/stops level unusable";
+         return GBE_EXEC_R_PREFLIGHT_FAILED;
+      }
+      if(type == ORDER_TYPE_BUY)
+      {
+         if(!(sl < market_price) || (tp > 0.0 && !(tp > market_price)))
+         {
+            detail = StringFormat("BUY stops on the wrong side (price=%.3f sl=%.3f tp=%.3f)", market_price, sl, tp);
+            return GBE_EXEC_R_PREFLIGHT_FAILED;
+         }
+         if((market_price - sl) < stops || (tp > 0.0 && (tp - market_price) < stops))
+         {
+            detail = StringFormat("BUY stops closer than the symbol minimum (%.3f)", stops);
+            return GBE_EXEC_R_PREFLIGHT_FAILED;
+         }
+      }
+      else
+      {
+         if(!(sl > market_price) || (tp > 0.0 && !(tp < market_price)))
+         {
+            detail = StringFormat("SELL stops on the wrong side (price=%.3f sl=%.3f tp=%.3f)", market_price, sl, tp);
+            return GBE_EXEC_R_PREFLIGHT_FAILED;
+         }
+         if((sl - market_price) < stops || (tp > 0.0 && (market_price - tp) < stops))
+         {
+            detail = StringFormat("SELL stops closer than the symbol minimum (%.3f)", stops);
+            return GBE_EXEC_R_PREFLIGHT_FAILED;
+         }
+      }
+
+      double margin = 0.0;
+      if(!OrderCalcMargin(type, m_symbol, in.volume, market_price, margin))
+      {
+         detail = "OrderCalcMargin failed";
+         return GBE_EXEC_R_PREFLIGHT_FAILED;
+      }
+      const double free_margin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+      if(!(margin > 0.0) || margin > free_margin)
+      {
+         detail = StringFormat("margin %.2f exceeds free margin %.2f", margin, free_margin);
+         return GBE_EXEC_R_PREFLIGHT_FAILED;
+      }
+      return GBE_EXEC_R_OK;
+   }
+
+   // Positions this EA owns (magic + symbol); foreign positions are not ours
+   // to count against the cap, and counting them would block the owner's other
+   // EAs for no reason.
+   virtual int OpenCount() const
+   {
+      if(m_magic == 0) return 0;
+      const int total = PositionsTotal();
+      int n = 0;
+      for(int i = 0; i < total; i++)
+      {
+         const ulong tk = PositionGetTicket(i);
+         if(tk == 0) continue;
+         if(!PositionSelectByTicket(tk)) continue;
+         if(PositionGetString(POSITION_SYMBOL) != m_symbol) continue;
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != m_magic) continue;
+         n++;
+      }
+      return n;
+   }
 
    virtual bool Send(const OrderIntent &in, GatewayAck &ack)
    {
       ack.Reset();
-      const int why = GateReason();
-      m_last_block = why;
+      string detail = "";
+      double market_price = 0.0;
+      const int why = PreflightIntent(in, detail, market_price);
       if(why != GBE_EXEC_R_OK)
       {
+         Note(detail, why);
          ack.reason = why;
          return false;
       }
 
+      const ENUM_ORDER_TYPE type = OrderTypeOf(in);
+      const int    digits = (int)SymbolInfoInteger(m_symbol, SYMBOL_DIGITS);
       MqlTradeRequest req;
       MqlTradeResult  res;
       ZeroMemory(req);
@@ -95,24 +294,29 @@ public:
       req.action       = TRADE_ACTION_DEAL;
       req.symbol       = m_symbol;
       req.volume       = in.volume;
-      req.type         = (in.direction == GBE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
-      req.price        = in.price;
-      req.sl           = in.sl_price;
-      req.tp           = in.tp_price;
-      req.deviation    = 0;                 // no invented slippage tolerance
+      req.type         = type;
+      req.price        = NormalizeDouble(market_price, digits);   // the market, not the level
+      req.sl           = NormalizeDouble(in.sl_price, digits);
+      req.tp           = (in.tp_price > 0.0) ? NormalizeDouble(in.tp_price, digits) : 0.0;
+      req.deviation    = (ulong)m_deviation_pts;
       req.magic        = m_magic;
-      req.type_filling = ORDER_FILLING_IOC;
-      req.comment      = "GBE";
+      req.type_filling = FillingOf();
+      req.type_time    = ORDER_TIME_GTC;
+      const string idhex = StringFormat("%08X%08X", (uint)(in.identity >> 32), (uint)in.identity);
+      req.comment      = "GBE " + StringSubstr(idhex, 0, 12);
 
       if(!OrderSend(req, res))
       {
          ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;
          ack.code   = (int)res.retcode;
+         ack.ticket = res.order;
+         Note(StringFormat("OrderSend failed (retcode=%u comment=%s)", res.retcode, res.comment),
+              GBE_EXEC_R_GATEWAY_REFUSED);
          return false;
       }
 
-      ack.code       = (int)res.retcode;
-      ack.ticket     = res.order;
+      ack.code   = (int)res.retcode;
+      ack.ticket = (res.order != 0) ? res.order : res.deal;
       ack.fill_price = res.price;
       ack.ok = (res.retcode == TRADE_RETCODE_DONE ||
                 res.retcode == TRADE_RETCODE_PLACED ||
@@ -120,6 +324,8 @@ public:
       if(!ack.ok)
       {
          ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;
+         Note(StringFormat("server refused the order (retcode=%u comment=%s)", res.retcode, res.comment),
+              GBE_EXEC_R_GATEWAY_REFUSED);
          return false;
       }
       return true;

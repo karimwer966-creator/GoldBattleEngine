@@ -73,6 +73,72 @@ void TestRetcodeMapping()
    CHECK(!GBE_ExecStateIsFinal(GBE_TXN_PENDING));
 }
 
+// A tiny gateway that answers with a chosen retcode: the only way to exercise
+// the "the broker decides the state" rule without a broker.
+class CAckStub : public CGBE_Gateway
+{
+private:
+   uint   m_code;
+   bool   m_ok;
+   double m_price;
+
+public:
+   CAckStub() { m_code = 0; m_ok = false; m_price = 0.0; }
+   void Config(const uint code, const bool ok, const double price)
+   { m_code = code; m_ok = ok; m_price = price; }
+
+   virtual int    Kind() const { return GBE_GW_DRYRUN; }
+   virtual string Name() const { return "ackstub"; }
+
+   virtual bool Send(const OrderIntent &in, GatewayAck &ack)
+   {
+      ack.Reset();
+      ack.code   = (int)m_code;
+      ack.ok     = m_ok;
+      ack.ticket = 4242;
+      ack.fill_price = m_price;
+      if(!m_ok) ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;
+      return m_ok;
+   }
+};
+
+// ---------------- 1b. the recorded state follows the broker retcode ----------
+void TestAckStates()
+{
+   Print("-- Recon: the broker retcode decides the recorded state");
+
+   ExecParams p;
+   MkParamsC(p);
+   CAckStub gw;
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   gw.Config(TRADE_RETCODE_DONE_PARTIAL, true, 2000.0);
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+   CHECK(LastReasonOf(x) == GBE_EXEC_R_OK);
+   CHECK(x.Partial() == 1);
+   CHECK(x.Filled() == 0);
+
+   gw.Config(TRADE_RETCODE_DONE, true, 2001.0);
+   x.OnBar(MkApproved(TC0 + 300, 2001.0), gw, 1);
+   CHECK(x.Filled() == 1);
+
+   gw.Config(TRADE_RETCODE_PLACED, true, 0.0);
+   x.OnBar(MkApproved(TC0 + 600, 2002.0), gw, 1);
+   Transaction t;
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_SENT);
+
+   // A requote is not a clean refusal: UNKNOWN, counted as such, never retried.
+   gw.Config(TRADE_RETCODE_REQUOTE, false, 0.0);
+   x.OnBar(MkApproved(TC0 + 900, 2003.0), gw, 1);
+   CHECK(LastReasonOf(x) == GBE_EXEC_R_UNKNOWN_OUTCOME);
+   CHECK(x.Unknown() == 1);
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_UNKNOWN);
+   CHECK(x.LedgerCount() >= 4);            // the attempt is remembered, so it cannot repeat
+}
+
 // ---------------- 2. kill switch is the first gate ----------------
 void TestKillSwitch()
 {
@@ -336,6 +402,7 @@ void OnStart()
    g_tests_run = 0;
    g_tests_failed = 0;
    TestRetcodeMapping();
+   TestAckStates();
    TestKillSwitch();
    TestTradeResults();
    TestRestartFloor();
