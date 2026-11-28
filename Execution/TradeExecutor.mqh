@@ -16,6 +16,7 @@
 
 #include "ExecTypes.mqh"
 #include "Gateway.mqh"
+#include "ExecLedger.mqh"
 
 class CTradeExecutor
 {
@@ -26,6 +27,7 @@ private:
    int         m_jhead;         // next write slot
    long        m_overwritten;   // writes that replaced an older slot
    long        m_bars;
+   long        m_bar_base;      // offset so a resumed session keeps counting
    long        m_intents;       // intents handed to a gateway
    long        m_filled;
    long        m_rejected;
@@ -35,6 +37,9 @@ private:
    int         m_last;          // journal slot written this bar, -1 = none
    int         m_last_reason;
    ulong       m_fp;
+   CExecLedger m_ledger;        // idempotency protection (not the diagnostic ring)
+   long        m_partial;
+   long        m_unknown;
 
    void MixU(const ulong v)
    {
@@ -63,6 +68,8 @@ private:
       MixU((ulong)m_rejected);
       MixU((ulong)m_expired);
       MixU((ulong)m_overwritten);
+      MixU((ulong)m_partial);
+      MixU((ulong)m_unknown);
       MixU((ulong)m_bars);
    }
 
@@ -75,6 +82,9 @@ private:
       MixU((ulong)(uint)m_p.max_open);
       MixU((ulong)(uint)m_p.timeout_bars);
       MixU((ulong)(uint)m_p.dedup_bars);
+      MixU(m_p.kill_switch ? (ulong)1 : (ulong)0);
+      MixU((ulong)(long)m_ledger.FloorBar());
+      MixU(m_ledger.FloorIdentity());
    }
 
    void EndBar(const int reason)
@@ -131,6 +141,7 @@ private:
       if(m_jn >= GBE_EXEC_JOURNAL_CAP) m_overwritten++;
       m_j[idx].Reset();
       m_j[idx].id = ++m_seq;
+      m_j[idx].identity = in.identity;
       m_j[idx].intent = in;
       m_j[idx].state = st;
       m_j[idx].reason = reason;
@@ -143,8 +154,43 @@ private:
       return idx;
    }
 
+   // Stable, reproducible identity of one decision. Derived from the decision
+   // itself, never from a market-event id (those are never consumed here).
+   ulong MakeIdentity(const OrderIntent &in) const
+   {
+      ulong h = (((ulong)0xCBF29CE4) << 32) | (ulong)0x84222325;
+      const ulong parts[6] =
+      {
+         (ulong)in.bar_time,
+         (ulong)(uint)(in.tf + 1),
+         (ulong)(uint)(in.kind + 2),
+         (ulong)(long)MathRound(in.price * 100.0),
+         (ulong)(uint)(in.direction + 1),
+         in.symbol_hash
+      };
+      for(int i = 0; i < 6; i++)
+      {
+         h ^= parts[i];
+         h *= (ulong)1099511628211;
+      }
+      return h;
+   }
+
 public:
    CTradeExecutor() { m_p.Reset(); Reset(); }
+
+   // Restart path: the previous session's last processed bar is the floor.
+   void SeedRestart(const long last_bar, const ulong last_identity)
+   {
+      m_ledger.SeedRestart(last_bar, last_identity);
+      m_bar_base = (last_bar >= 0) ? (last_bar + 1) : 0;
+      ResetHash();
+   }
+
+   long  FloorBar()    const { return m_ledger.FloorBar(); }
+   int   LedgerCount() const { return m_ledger.Count(); }
+   long  Partial()     const { return m_partial; }
+   long  Unknown()     const { return m_unknown; }
 
    bool Init(const ExecParams &p)
    {
@@ -161,6 +207,7 @@ public:
       m_jhead = 0;
       m_overwritten = 0;
       m_bars = 0;
+      m_bar_base = 0;
       m_intents = 0;
       m_filled = 0;
       m_rejected = 0;
@@ -169,6 +216,9 @@ public:
       m_seq = 0;
       m_last = -1;
       m_last_reason = GBE_EXEC_R_OK;
+      m_partial = 0;
+      m_unknown = 0;
+      m_ledger.Reset();
       ResetHash();
    }
 
@@ -176,7 +226,7 @@ public:
    void OnBar(const RiskResult &risk, CGBE_Gateway &gw, const ulong symbol_hash)
    {
       m_bars++;
-      const long bar = m_bars - 1;
+      const long bar = m_bar_base + (m_bars - 1);
       m_last = -1;
       ExpireOld(bar, gw);
 
@@ -198,6 +248,9 @@ public:
       in.evidence_count = n;
       for(int i = 0; i < n; i++) in.evidence[i] = risk.evidence[i];
 
+      in.identity = MakeIdentity(in);
+
+      if(m_p.kill_switch)                               { EndBar(GBE_EXEC_R_KILL_SWITCH); return; }
       if(!m_p.enabled)                                  { EndBar(GBE_EXEC_R_DISABLED); return; }
       if(!risk.approved)                                { EndBar(GBE_EXEC_R_NO_APPROVAL); return; }
       if(m_p.max_open <= 0 || m_p.timeout_bars <= 0 || m_p.gateway == GBE_GW_NONE)
@@ -207,6 +260,7 @@ public:
                                                         { EndBar(GBE_EXEC_R_BAD_INTENT); return; }
       if(!(in.volume > 0.0) || !(in.price > 0.0) || !(in.sl_price > 0.0))
                                                         { EndBar(GBE_EXEC_R_BAD_INTENT); return; }
+      if(!m_ledger.Allow(in.identity, bar))              { EndBar(GBE_EXEC_R_IDENTITY_REPLAY); return; }
       if(gw.OpenCount() >= m_p.max_open)                { EndBar(GBE_EXEC_R_MAX_OPEN); return; }
       if(DuplicateFound(in, bar))                       { EndBar(GBE_EXEC_R_DUPLICATE_INTENT); return; }
 
@@ -228,10 +282,37 @@ public:
          st = GBE_TXN_FILLED;
          m_filled++;
       }
+      m_ledger.Remember(in.identity, bar);      // protection survives a ring wrap
       m_last = Store(in, st, GBE_EXEC_R_OK, ack.ticket, ack.fill_price, bar);
       m_last_reason = GBE_EXEC_R_OK;
       m_reason[GBE_EXEC_R_OK]++;
       MixBar();
+   }
+
+   // Broker answer, routed by the EA's OnTradeTransaction. Pure mapping: no
+   // I/O, no retry, no assumption that a timeout means cancelled.
+   void OnTradeResult(const ulong ticket, const uint retcode, const double price)
+   {
+      if(ticket == 0) return;
+      for(int i = 0; i < m_jn; i++)
+      {
+         if(m_j[i].ticket != ticket) continue;
+         m_j[i].retcode = retcode;
+         const ENUM_GBE_TXN_STATE st = GBE_ExecStateFromRetcode(retcode);
+         if(st == m_j[i].state) return;                      // same answer twice
+         if(GBE_ExecStateIsFinal(m_j[i].state) &&
+            st != GBE_TXN_FILLED && st != GBE_TXN_PARTIAL) return;
+         if(st == GBE_TXN_FILLED)       { m_filled++;  m_j[i].reason = GBE_EXEC_R_OK; }
+         else if(st == GBE_TXN_PARTIAL) { m_partial++; m_j[i].reason = GBE_EXEC_R_OK; }
+         else if(st == GBE_TXN_UNKNOWN) { m_unknown++; m_j[i].reason = GBE_EXEC_R_UNKNOWN_OUTCOME; }
+         else if(st == GBE_TXN_REJECTED){ m_rejected++; m_j[i].reason = GBE_EXEC_R_GATEWAY_REFUSED; }
+         if(price > 0.0) m_j[i].fill_price = price;
+         m_j[i].state = st;
+         m_last = i;
+         m_last_reason = m_j[i].reason;
+         MixBar();
+         return;
+      }
    }
 
    ExecParams Params() const { return m_p; }

@@ -195,14 +195,14 @@ void TestExecMaxOpen()
    MkExec(p, true, GBE_GW_DRYRUN, 1, 5, 0);   // one open at most
    CHECK(x.Init(p));
 
-   RiskResult r = MkRisk(true);
-   x.OnBar(r, gw, 1);
+   RiskResult r = MkRisk(true, GBE_BUY, 0.10, 2000.0, 1999.0, 0.0, TE0);
+   x.OnBar(r, gw, 1);                             // bar 0
    CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
    CHECK(LastIs(x, GBE_TXN_FILLED));
    CHECK(gw.OpenCount() == 1);
 
-   RiskResult r2 = MkRisk(true, GBE_SELL, 0.10, 2010.0, 2011.0, 0.0);
-   x.OnBar(r2, gw, 1);
+   RiskResult r2 = MkRisk(true, GBE_SELL, 0.10, 2010.0, 2011.0, 0.0, TE0 + 300);
+   x.OnBar(r2, gw, 1);                            // bar 1
    CHECK(LastExecReason(x) == GBE_EXEC_R_MAX_OPEN);
    CHECK(x.Filled() == 1);
 
@@ -212,7 +212,8 @@ void TestExecMaxOpen()
    GatewayAck ack;
    ack.Reset();
    CHECK(gw.Cancel(t.ticket, ack));
-   x.OnBar(r2, gw, 1);
+   RiskResult r3 = MkRisk(true, GBE_SELL, 0.10, 2010.0, 2011.0, 0.0, TE0 + 600);
+   x.OnBar(r3, gw, 1);                            // bar 2
    CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
    CHECK(x.Filled() == 2);
 }
@@ -227,21 +228,19 @@ void TestExecDuplicate()
    CTradeExecutor x;
    MkExec(p, true, GBE_GW_DRYRUN, 10, 5, 3);   // dedup 3 bars
    CHECK(x.Init(p));
-   RiskResult r = MkRisk(true);
-
-   x.OnBar(r, gw, 1);                       // bar 0: filled
-   CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
-   x.OnBar(r, gw, 1);                       // bar 1
-   CHECK(LastExecReason(x) == GBE_EXEC_R_DUPLICATE_INTENT);
-   x.OnBar(r, gw, 1);                       // bar 2
-   CHECK(LastExecReason(x) == GBE_EXEC_R_DUPLICATE_INTENT);
-   x.OnBar(r, gw, 1);                       // bar 3: window passed
-   CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
+   for(int i = 0; i < 4; i++)
+   {
+      RiskResult r = MkRisk(true, GBE_BUY, 0.10, 2000.0, 1999.0, 2000.5, TE0 + i * 300);
+      x.OnBar(r, gw, 1);
+      if(i == 0)                          CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
+      else if(i < 3)                      CHECK(LastExecReason(x) == GBE_EXEC_R_DUPLICATE_INTENT);
+      else                                CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
+   }
    CHECK(x.Filled() == 2);
    CHECK(x.ReasonCount(GBE_EXEC_R_DUPLICATE_INTENT) == 2);
 
    // Opposite direction on the same level is a different intent.
-   RiskResult s = MkRisk(true, GBE_SELL, 0.10, 2000.0, 1999.0, 2000.5);
+   RiskResult s = MkRisk(true, GBE_SELL, 0.10, 2000.0, 1999.0, 2000.5, TE0 + 4 * 300);
    x.OnBar(s, gw, 1);
    CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
 }
@@ -256,7 +255,7 @@ void TestExecGatewayRefusal()
    CTradeExecutor x;
    MkExec(p, true, GBE_GW_DRYRUN, 4, 5, 0);
    CHECK(x.Init(p));
-   RiskResult r = MkRisk(true);
+   RiskResult r = MkRisk(true, GBE_BUY, 0.10, 2000.0, 1999.0, 0.0, TE0);
 
    gw.SetRejectNext(GBE_EXEC_R_GATEWAY_REFUSED);
    x.OnBar(r, gw, 1);
@@ -266,7 +265,8 @@ void TestExecGatewayRefusal()
    CHECK(gw.OpenCount() == 0);
 
    // A refusal never blocks the next attempt.
-   x.OnBar(r, gw, 1);
+   RiskResult r2 = MkRisk(true, GBE_BUY, 0.10, 2000.0, 1999.0, 0.0, TE0 + 300);
+   x.OnBar(r2, gw, 1);
    CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
    CHECK(x.Filled() == 1);
 }
@@ -333,18 +333,16 @@ void TestExecTimeout()
    CTradeExecutor x;
    MkExec(p, true, GBE_GW_DRYRUN, 5, 2, 0);     // timeout 2 bars
    CHECK(x.Init(p));
-   RiskResult r = MkRisk(true);
-
-   x.OnBar(r, gw, 1);                          // bar 0
+   x.OnBar(MkRisk(true, GBE_BUY, 0.10, 2000.0, 1999.0, 0.0, TE0), gw, 1);          // bar 0
    CHECK(LastExecReason(x) == GBE_EXEC_R_OK);
    CHECK(LastIs(x, GBE_TXN_ACCEPTED));
    CHECK(x.Filled() == 0 && x.Expired() == 0);
 
-   x.OnBar(r, gw, 1);                          // bar 1: still inside the window
+   x.OnBar(MkRisk(true, GBE_BUY, 0.10, 2001.0, 2000.0, 0.0, TE0 + 300), gw, 1);    // bar 1
    CHECK(LastIs(x, GBE_TXN_ACCEPTED));
    CHECK(x.Expired() == 0);
 
-   x.OnBar(r, gw, 1);                          // bar 2: bar 0 ages out
+   x.OnBar(MkRisk(true, GBE_BUY, 0.10, 2002.0, 2001.0, 0.0, TE0 + 600), gw, 1);    // bar 2: bar 0 ages out
    CHECK(x.Expired() == 1);
    CHECK(x.ReasonCount(GBE_EXEC_R_TIMEOUT) == 1);
 
