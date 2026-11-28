@@ -1,0 +1,6 @@
+# MetaEditor build output. Compiled binaries are never source: do not commit them.
+*.ex5
+
+# EventStore binaries. Written at runtime into MQL5/Files (live) or the tester
+# agent folder; they are data, not deliverables.
+*.bin
