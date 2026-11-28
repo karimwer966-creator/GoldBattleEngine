@@ -40,6 +40,8 @@ private:
    CExecLedger m_ledger;        // idempotency protection (not the diagnostic ring)
    long        m_partial;
    long        m_unknown;
+   long        m_filled_mock;   // fills produced by an in-memory gateway
+   long        m_filled_demo;   // fills reported by a real (demo) gateway
 
    void MixU(const ulong v)
    {
@@ -70,6 +72,8 @@ private:
       MixU((ulong)m_overwritten);
       MixU((ulong)m_partial);
       MixU((ulong)m_unknown);
+      MixU((ulong)m_filled_mock);
+      MixU((ulong)m_filled_demo);
       MixU((ulong)m_bars);
    }
 
@@ -94,9 +98,10 @@ private:
       MixBar();
    }
 
-   // Aging out a transaction also releases it at the gateway; a failed cancel
-   // is ignored on purpose (the transaction is already expired and MAX_OPEN
-   // keeps protecting us).
+   // Aging out a transaction tries to cancel it, but never ASSUMES the cancel
+   // worked: a confirmed cancel is EXPIRED/TIMEOUT, a failed one is an UNKNOWN
+   // outcome (the order may still be alive at the broker). Nothing is retried
+   // either way; MAX_OPEN keeps protecting the account.
    void ExpireOld(const long bar, CGBE_Gateway &gw)
    {
       if(m_p.timeout_bars <= 0) return;
@@ -105,16 +110,28 @@ private:
          if(m_j[i].state != GBE_TXN_PENDING && m_j[i].state != GBE_TXN_SENT &&
             m_j[i].state != GBE_TXN_ACCEPTED) continue;
          if((bar - m_j[i].bar_index) < (long)m_p.timeout_bars) continue;
-         if(m_j[i].ticket != 0)
+
+         bool cancelled = (m_j[i].ticket == 0);        // nothing was ever placed
+         if(!cancelled)
          {
             GatewayAck c;
             c.Reset();
-            gw.Cancel(m_j[i].ticket, c);
+            cancelled = gw.Cancel(m_j[i].ticket, c);
          }
-         m_j[i].state = GBE_TXN_EXPIRED;
-         m_j[i].reason = GBE_EXEC_R_TIMEOUT;
-         m_expired++;
-         m_reason[GBE_EXEC_R_TIMEOUT]++;
+         if(cancelled)
+         {
+            m_j[i].state  = GBE_TXN_EXPIRED;
+            m_j[i].reason = GBE_EXEC_R_TIMEOUT;
+            m_expired++;
+            m_reason[GBE_EXEC_R_TIMEOUT]++;
+         }
+         else
+         {
+            m_j[i].state  = GBE_TXN_UNKNOWN;
+            m_j[i].reason = GBE_EXEC_R_UNKNOWN_OUTCOME;
+            m_unknown++;
+            m_reason[GBE_EXEC_R_UNKNOWN_OUTCOME]++;
+         }
       }
    }
 
@@ -135,7 +152,7 @@ private:
    }
 
    int Store(const OrderIntent &in, const ENUM_GBE_TXN_STATE st, const int reason,
-             const ulong ticket, const double fill, const long bar)
+             const ulong ticket, const double fill, const long bar, const int gw_kind)
    {
       const int idx = m_jhead;
       if(m_jn >= GBE_EXEC_JOURNAL_CAP) m_overwritten++;
@@ -149,6 +166,7 @@ private:
       m_j[idx].fill_price = fill;
       m_j[idx].bar_time = in.bar_time;
       m_j[idx].bar_index = bar;
+      m_j[idx].gw_kind = gw_kind;
       m_jhead = (m_jhead + 1) % GBE_EXEC_JOURNAL_CAP;
       if(m_jn < GBE_EXEC_JOURNAL_CAP) m_jn++;
       return idx;
@@ -218,6 +236,8 @@ public:
       m_last_reason = GBE_EXEC_R_OK;
       m_partial = 0;
       m_unknown = 0;
+      m_filled_mock = 0;
+      m_filled_demo = 0;
       m_ledger.Reset();
       ResetHash();
    }
@@ -281,7 +301,7 @@ public:
          // A refused attempt is remembered too: a gateway that already saw this
          // intent (a preflight refusal included) must never see it again.
          m_ledger.Remember(in.identity, bar);
-         m_last = Store(in, stf, why, ack.ticket, 0.0, bar);
+         m_last = Store(in, stf, why, ack.ticket, 0.0, bar, gw.Kind());
          EndBar(why);                                  // counts the reason and mixes the bar
          return;
       }
@@ -292,11 +312,16 @@ public:
       if(ack.code != 0)                    st = GBE_ExecStateFromRetcode((uint)ack.code);
       else if(ack.fill_price > 0.0)        st = GBE_TXN_FILLED;
       if(ack.ok && st == GBE_TXN_REJECTED) st = GBE_TXN_ACCEPTED;
-      if(st == GBE_TXN_FILLED)       m_filled++;
+      if(st == GBE_TXN_FILLED)
+      {
+         m_filled++;
+         if(gw.Kind() == GBE_GW_REAL) m_filled_demo++;   // a broker said so
+         else                         m_filled_mock++;   // in-memory only
+      }
       else if(st == GBE_TXN_PARTIAL) m_partial++;
       else if(st == GBE_TXN_UNKNOWN) m_unknown++;
       m_ledger.Remember(in.identity, bar);      // protection survives a ring wrap
-      m_last = Store(in, st, GBE_EXEC_R_OK, ack.ticket, ack.fill_price, bar);
+      m_last = Store(in, st, GBE_EXEC_R_OK, ack.ticket, ack.fill_price, bar, gw.Kind());
       m_last_reason = GBE_EXEC_R_OK;
       m_reason[GBE_EXEC_R_OK]++;
       MixBar();
@@ -333,6 +358,8 @@ public:
    long  Bars()      const { return m_bars; }
    long  Intents()   const { return m_intents; }
    long  Filled()    const { return m_filled; }
+   long  FilledMock() const { return m_filled_mock; }
+   long  FilledDemo() const { return m_filled_demo; }
    long  Rejected()  const { return m_rejected; }
    long  Expired()   const { return m_expired; }
    long  Overwritten() const { return m_overwritten; }

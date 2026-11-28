@@ -6,6 +6,7 @@
 #include "../Execution/Gateway.mqh"
 #include "../Execution/TradeExecutor.mqh"
 #include "../Execution/ExecLedger.mqh"
+#include "../Execution/RealGateway.mqh"
 #include "TestFramework.mqh"
 
 // Failure, ambiguity, restart and duplicate-protection behaviour of the executor.
@@ -397,12 +398,98 @@ void TestNoLeak()
    CHECK(x.Intents() == 1);
 }
 
+// ---------------- 8. the real gateway refuses with the shipped defaults ------
+void TestRealGatewayGuards()
+{
+   Print("-- Recon: the real gateway cannot send, and the lock is checked first");
+
+   CRealGateway rg;                       // defaults: lock OFF, allow OFF, magic 0
+   CHECK(rg.Locked());
+   CHECK(!rg.Allowed());
+   CHECK(rg.Kind() == GBE_GW_REAL);
+
+   string d = "";
+   CHECK(rg.Preflight(d) == GBE_EXEC_R_REAL_SEND_LOCKED);   // no platform read yet
+   CHECK(StringLen(d) > 0);
+
+   rg.Config(true, false, true, "XAUUSD", 12345);            // lock open, owner switch off
+   CHECK(rg.Preflight(d) == GBE_EXEC_R_REAL_SEND_LOCKED);
+
+   rg.Config(true, true, true, "XAUUSD", 0);                 // magic 0 is a config error
+   CHECK(rg.Preflight(d) == GBE_EXEC_R_NOT_CONFIGURED);
+
+   // Send() with the lock closed must fail before touching the terminal.
+   OrderIntent in;
+   in.Reset();
+   in.direction = GBE_BUY;
+   in.volume = 0.10;
+   in.price = 2000.0;
+   in.sl_price = 1999.0;
+   CRealGateway locked;                    // defaults again
+   GatewayAck ack;
+   CHECK(!locked.Send(in, ack));
+   CHECK(ack.reason == GBE_EXEC_R_REAL_SEND_LOCKED);
+}
+
+// ---------------- 9. fills are classified, timeouts are honest --------------
+void TestFillClassAndTimeout()
+{
+   Print("-- Recon: mock vs demo fills, and a timeout never assumes the cancel worked");
+
+   ExecParams p;
+   MkParamsC(p, 8, 2, 0);                  // timeout = 2 bars
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   CAckStub gw;
+   gw.Config(TRADE_RETCODE_PLACED, true, 0.0);       // accepted, no fill
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+   Transaction t;
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_SENT);
+   CHECK(t.gw_kind == GBE_GW_DRYRUN);               // classification is recorded
+
+   x.OnBar(MkApproved(TC0 + 300, 2001.0), gw, 1);
+   x.OnBar(MkApproved(TC0 + 600, 2002.0), gw, 1);   // the first one ages out here
+   CHECK(x.Expired() == 0);                         // cancel not confirmed -> not "expired"
+   CHECK(x.Unknown() == 1);                         // it is an UNKNOWN outcome
+   CHECK(x.Unknown() >= 1);
+
+   // A gateway that does confirm the cancel produces EXPIRED instead.
+   ExecParams p2;
+   MkParamsC(p2, 8, 2, 0);
+   CTradeExecutor y;
+   CHECK(y.Init(p2));
+   CDryRunGateway dry;
+   dry.SetFillEnabled(false);                       // acknowledged, no fill, ticket issued
+   y.OnBar(MkApproved(TC0, 2000.0), dry, 1);
+   CHECK(y.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_ACCEPTED);
+   y.OnBar(MkApproved(TC0 + 300, 2001.0), dry, 1);
+   y.OnBar(MkApproved(TC0 + 600, 2002.0), dry, 1);
+   CHECK(y.Expired() == 1);
+   CHECK(y.Unknown() == 0);
+
+   // Filled-by-mock is counted separately from filled-by-broker.
+   ExecParams p3;
+   MkParamsC(p3);
+   CTradeExecutor z;
+   CHECK(z.Init(p3));
+   CDryRunGateway g2;
+   z.OnBar(MkApproved(TC0, 2000.0), g2, 1);
+   CHECK(z.Filled() == 1);
+   CHECK(z.FilledMock() == 1);
+   CHECK(z.FilledDemo() == 0);
+}
+
 void OnStart()
 {
    g_tests_run = 0;
    g_tests_failed = 0;
    TestRetcodeMapping();
    TestAckStates();
+   TestRealGatewayGuards();
+   TestFillClassAndTimeout();
    TestKillSwitch();
    TestTradeResults();
    TestRestartFloor();

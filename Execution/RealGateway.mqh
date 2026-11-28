@@ -147,10 +147,18 @@ public:
          detail = "the server does not allow expert trading on this account";
          return GBE_EXEC_R_TRADE_NOT_ALLOWED;
       }
-      if(m_demo_only &&
-         (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE) != ACCOUNT_TRADE_MODE_DEMO)
+      // Account type is re-read on EVERY send and there is no override in this
+      // build: a real account, a contest account and an unknown type are all
+      // refused. (The EA refuses to start with InpExecDemoOnly=false.)
+      const long am = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+      if(am != (long)ACCOUNT_TRADE_MODE_DEMO)
       {
-         detail = "demo-only is ON and the account is NOT a demo account";
+         if(am == (long)ACCOUNT_TRADE_MODE_REAL)
+            detail = "account is a REAL account: sending is blocked unconditionally";
+         else if(am == (long)ACCOUNT_TRADE_MODE_CONTEST)
+            detail = "account is a CONTEST account: only a DEMO account may send";
+         else
+            detail = StringFormat("account type unknown (%I64d): fail closed", am);
          return GBE_EXEC_R_NOT_DEMO;
       }
 

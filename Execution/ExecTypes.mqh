@@ -13,7 +13,7 @@
 #include "../Intelligence/BattleCommon.mqh"
 #include "../Risk/RiskTypes.mqh"    // RiskResult is the only input (struct only, no engine)
 
-#define GBE_EXEC_LOGIC_VERSION 1
+#define GBE_EXEC_LOGIC_VERSION 2
 #define GBE_EXEC_MAX_EVIDENCE  8
 #define GBE_EXEC_JOURNAL_CAP   64     // fixed journal capacity (diagnostic ring)
 #define GBE_EXEC_LEDGER_CAP    128    // fixed idempotency ledger (protection, not diagnostic)
@@ -136,6 +136,7 @@ struct Transaction
    uint               retcode;       // broker retcode, 0 when not applicable
    datetime           bar_time;
    long               bar_index;
+   int                gw_kind;       // ENUM_GBE_GATEWAY_KIND: mock vs demo-broker fills
 
    void Reset()
    {
@@ -149,6 +150,7 @@ struct Transaction
       retcode = 0;
       bar_time = 0;
       bar_index = -1;
+      gw_kind = GBE_GW_NONE;
    }
 };
 
