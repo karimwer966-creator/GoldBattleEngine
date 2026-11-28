@@ -1,0 +1,76 @@
+; GoldBattleEngine v1.20 - DEMO WIRING TEST preset
+;
+; هذه القيم قيم اختبار سباكة على حساب تجريبي، وليست استراتيجية ولا توصية.
+; عدّلها كما تريد قبل التشغيل. الحجم والوقف والهدف أرقام يختارها المالك.
+;
+; للتحميل: MT5 -> Experts -> GoldBattleEngine -> Load -> هذا الملف.
+; الإرسال الحقيقي على حساب تجريبي يحتاج ثلاثة مفاتيح معاً:
+;   InpExecMode=2 (AUTO)  +  InpExecReleaseLock=true  +  InpExecAllowRealSend=true
+; وإن كان InpExecDemoOnly=true (الافتراضي) فالحساب الحقيقي مرفوض بـ NOT_DEMO.
+;
+InpExecMode=2
+InpM5Bars=10000
+InpHtfBars=1000
+InpAtrPeriod=14
+InpLogEvents=true
+InpProfile=true
+InpDetect=true
+InpWinD1=5
+InpWinH4=10
+InpWinH1=24
+InpWinM15=48
+InpWinM5=0
+InpAttackK=0.5
+InpTailRatio=0.5
+InpBreakCloses=2
+InpExpireBars=24
+InpMaxBattles=64
+InpControl=true
+InpCtrlWindowBars=288
+InpCtrlWAttack=1.0
+InpCtrlWDefense=1.0
+InpCtrlWBreak=1.0
+InpCtrlWRejection=1.0
+InpCtrlWD1=1.0
+InpCtrlWH4=1.0
+InpCtrlWH1=1.0
+InpCtrlWM15=1.0
+InpCtrlWM5=1.0
+InpCtrlThreshold=0.20
+InpCtrlHysteresis=0.05
+InpStory=true
+InpDecEnabled=true
+InpDecBrokenPolicy=0
+InpDecUnbrokenPolicy=0
+InpDecRequireControl=false
+InpDecMinStoryEvents=1
+InpDecMaxCandidates=1
+InpDecCooldownBars=0
+InpDecLogEveryBar=false
+InpRiskEnabled=true
+InpRiskVolumeLots=0.01
+InpRiskSlPoints=500
+InpRiskTpPoints=1000
+InpRiskMaxRiskMoney=100.0
+InpRiskMaxOpenRisk=0.0
+InpRiskMaxPositions=5
+InpRiskMaxMarginPct=0.0
+InpRiskDupBars=0
+InpRiskCooldownBars=0
+InpRiskLogEveryBar=true
+InpExecEnabled=true
+InpExecMaxOpen=2
+InpExecTimeoutBars=12
+InpExecDedupBars=0
+InpExecKillSwitch=false
+InpExecReleaseLock=true
+InpExecAllowRealSend=true
+InpExecDemoOnly=true
+InpExecMagic=20261128
+InpExecLogEveryBar=true
+InpExecPersistState=true
+InpExecStateFile=GBE_exec_state.bin
+InpExecDeviationPts=30
+InpExecFilling=0
+InpTestSignal=1
+InpTestSignalAck=true

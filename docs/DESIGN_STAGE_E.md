@@ -75,6 +75,10 @@ REQUOTE/PRICE_CHANGED/PRICE_OFF/TIMEOUT/CONNECTION ⇒ **UNKNOWN** (لا إعا�
 `OnTradeTransaction` في EA تمرّر `trans.order/retcode/price` إلى `CTradeExecutor::OnTradeResult`؛
 الحالة النهائية لا تُستبدل برفض لاحق، والإجابة المكررة لا تُعدّ مرتين.
 **KillSwitch:** `ExecParams.kill_switch` أول بوابة، قبل التعطيل وقبل كل شيء.
+**preflight قبل كل إرسال:** سعر سوق (Ask/Bid) موجود، الحجم على شبكة الرمز وداخل min/max،
+الوقف/الهدف في الجهة الصحيحة وبمسافة `SYMBOL_TRADE_STOPS_LEVEL` على الأقل، `OrderCalcMargin` ناجح
+والهامش الحر يغطيه، وطريقة التعبئة من `SYMBOL_FILLING_MODE`. أي فشل ⇒ `PREFLIGHT_FAILED` برفض،
+لا تعديل صامت. والسعر المُرسل هو **سعر السوق**، لا سعر المستوى.
 
 ## 5. الحتمية والبصمة والإصدار
 
