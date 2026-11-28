@@ -78,7 +78,7 @@
 | 12. Per bar: the bar's events first, then `OnBar()` exactly once; replay from `g_store_start`, bar by bar | PASS | `mq5:470-486` (record → feed → `OnBar`), `mq5:244-260` (replay keyed on `NEW_BAR`). | — |
 | 13. Warnings are errors; MQL5 pitfalls; list every program that needs an F7 | Complies in code; the rebuild map is in §2.2 | Struct-by-value and `CFingerprint` signatures already correct (section 2). | — |
 | 14. Clean source; EA delivered as a full-file replacement with every changed line listed | PASS for source; the full-file rule starts with Stage B | Section 2. | — |
-| 15. Read before editing; real identifiers; state every assumption about unread code | Complied | Every claim carries a file:line. The one assumption I cannot settle from source alone is A-2 (whether the tester's first `CopyRates` returns pre-range bars). | A-2 |
+| 15. Read before editing; real identifiers; state every assumption about unread code | Complied | Every claim carries a file:line. The only assumption I could not settle from source alone was A-2 (whether the tester's first `CopyRates` returns pre-range bars); the owner confirmed it: the warm-up consumed 10 000 bars of a 70 909-bar pre-range cache, so no in-range bar was consumed. Closed. | A-2 |
 | 16. No extra work | Complied | This revision adds only what the restated coverage list names. | — |
 
 ### 2.2 Log-line inventory (rule 11) and the F7 dependency map (rule 13)
@@ -261,7 +261,9 @@ Two positive determinism properties worth stating explicitly, because Stage B de
 
 **Stage B prediction cross-check — CONFIRMED by the owner (A-3).** The full run printed `[WARMUP] bars=10000 | ATR ready=yes | active battles=0`. Because no warm-up battle survived the warm-up, `g_w_created = g_w_expired = 262`, so `opened = 3339 − 262 = 3077` and `orphan_end = 0` now follow from confirmed data instead of from my inference. This is the only prediction in this document that no longer depends on an assumption.
 
-**A-2 — answered yes, with one flagged number.** Owner: "yes (tester log: 70909 M5 bars from 2025.01.02; `[WARMUP] bars=10000`, ATR ready=yes)". Flag: `70909 − 64281 = 6628`, which is *fewer* than the 10 000 bars the warm-up consumed, so `70909` cannot be the pre-range M5 count. The log arithmetic settles the conclusion independently of that number: `75884 − 8526 − 3077 = 64281` = the in-range bar count, so every in-range bar was logged and the warm-up consumed no in-range bar. Either `70909` also counts bars from before 2025.01.02, or the startup line's date is not the first M5 bar. **It changes no total and does not block Stage B**; one line from you closes it.
+**A-2 — answered yes; my flag was wrong and is withdrawn.** Owner, first answer: "yes (tester log: 70909 M5 bars from 2025.01.02; `[WARMUP] bars=10000`, ATR ready=yes)". Owner, correction: **`70909` is the M5 history cache *before* the test range** (2025.01.02 01:00 → 2025.12.31 23:55) and is unrelated to the 64 281 bars processed inside the range — **the two numbers must not be subtracted**. The warm-up consumed 10 000 of those pre-range bars.
+
+I had flagged `70909 − 64281 = 6628 < 10000`, which only holds if `70909` were "everything from 2025.01.02 up to the range start". It is a pre-range cache of its own, so the subtraction was meaningless and the flag is withdrawn. The conclusion is unchanged and never depended on that number: the warm-up drew on pre-range bars only, most likely via the same 10 000-deep `CopyRates` request (`mq5:181-201`), so all 64 281 in-range bars were processed live and `75884 − 8526 − 3077 = 64281` holds exactly. **No total changes; A-2 is closed.**
 
 ---
 
@@ -353,7 +355,7 @@ Two caveats that matter for Stage B design (not discrepancies, but they constrai
 | # | Question | Owner answer | Status |
 |---|---|---|---|
 | A-1 | Create the rollback tag | "will tag after diffing local folder vs main" | **OPEN — blocks Stage B code** |
-| A-2 | Does the tester's first `CopyRates` return pre-range bars? | "yes (tester log: 70909 M5 bars from 2025.01.02; `[WARMUP] bars=10000`, ATR ready=yes)" | **ANSWERED** — conclusion confirmed; the `70909` figure is flagged in §4 and changes no total |
+| A-2 | Does the tester's first `CopyRates` return pre-range bars? | "yes (tester log: 70909 M5 bars from 2025.01.02; `[WARMUP] bars=10000`, ATR ready=yes)" — then corrected: `70909` is the **pre-range** M5 cache, unrelated to the 64 281 in-range bars; warm-up took 10 000 of it. **Do not subtract.** | **ANSWERED — CLOSED**. My earlier flag (`6628 < 10000`) assumed `70909` ended at the range start and is withdrawn (§4). No total changes. |
 | A-3 | What did `active battles=` print? | `0` | **ANSWERED** — `opened = 3077` and `orphan_end = 0` are now derived, not assumed (§4) |
 | A-4 | Leave H-03 / H-04 untouched? | Yes, untouched — and **Stage B must not measure or explain them**, only count the four end classes; Breaks − Rejections stays unexplained | **ANSWERED — applied** to H-03, H-04, §5, O-3 and §10 |
 | A-5 | Do the committed `.ex5` files stay? | No: do not commit `.ex5` or the event `.bin`; add both to `.gitignore` as a separate tiny commit, no code | **ANSWERED — applied** in a separate commit on this branch (`.gitignore`); untracking the nine existing `.ex5` files is still open and needs your go-ahead |
