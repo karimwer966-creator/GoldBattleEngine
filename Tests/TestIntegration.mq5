@@ -1,5 +1,6 @@
 #property script_show_inputs
 #include "../Core/Types.mqh"
+#include "../DataStructures/EventStore.mqh"   // GBE_Hex64 (log helper only)
 #include "../Intelligence/BattleCommon.mqh"
 #include "../Intelligence/StoryEngine.mqh"
 #include "../Intelligence/ControlAnalyzer.mqh"

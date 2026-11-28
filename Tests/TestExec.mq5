@@ -15,7 +15,7 @@ const datetime TE0 = D'2025.01.06 00:00';
 RiskResult MkRisk(const bool approved, const ENUM_GBE_DECISION dir = GBE_BUY,
                   const double vol = 0.10, const double price = 2000.0,
                   const double sl = 1999.0, const double tp = 2000.5,
-                  const datetime t = TE0)
+                  const datetime t = 0)          // 0 = TE0 (a const global is not a valid default argument)
 {
    RiskResult r;
    r.Reset();
@@ -28,7 +28,7 @@ RiskResult MkRisk(const bool approved, const ENUM_GBE_DECISION dir = GBE_BUY,
    r.tp_price = tp;
    r.risk_money = 10.0;
    r.risk_pct = 0.001;
-   r.bar_time = t;
+   r.bar_time = (t == 0) ? TE0 : t;
    r.tf = PERIOD_H1;
    r.kind = GBE_LEVEL_RESISTANCE;
    r.story_first_id = 701;
