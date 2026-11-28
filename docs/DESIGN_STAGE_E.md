@@ -1,0 +1,106 @@
+# المرحلة E — التنفيذ (Execution): وثيقة تصميم
+
+**الحالة:** تصميم مكتوب قبل كود المرحلة E، بموجب تفويض المالك نفسه (D/E/F).
+**مرجع الكود:** الفرع `arena/700951aa-goldbattleengine` عند `22e0388` (بعد المرحلة D).
+**قاعدة حاكمة:** لا أمر وسيط، لا سياسة تداول، لا حد مالي مُخترع. كل حالة غير محدَّدة **تفشل مغلقاً**.
+
+---
+
+## 1. الحدود
+
+**تدخل:** `RiskResult` المقبول فقط (لا شيء غيره) + `ExecParams` من المالك + بوابة (`gateway`).
+**تخرج:** محاولة تنفيذ واحدة (transaction) بحالة صريحة، أو رفض صريح برمز سبب.
+
+**لا تفعل:** لا تحسب حجماً ولا وقفاً ولا هدفاً (تنسخها من `RiskResult` حرفياً وتتحقق من صلاحيتها فقط)،
+لا تعيد تقييم المخاطرة، لا تقرأ السوق، لا تكتب في `EventStore`، لا تسحب `CEventIdGenerator`،
+لا تعيد المحاولة تلقائياً، لا تعدّل أمراً قائماً، لا تدير مركزاً مفتوحاً.
+
+**اتجاه التبعية:** `Decision → Risk → Execution`. الملف `Execution/*` لا يستورد `Intelligence/DecisionEngine.mqh`
+ولا `Risk/RiskManager.mqh`؛ يستهلك `RiskResult` (من `Risk/RiskTypes.mqh`) كبنية بيانات فقط.
+
+## 2. عقد البيانات
+
+| البنية | الحقول |
+|---|---|
+| `OrderIntent` | `symbol_key, direction, volume, price, sl_price, tp_price, bar_time, tf, kind, story_first_id, story_last_id, evidence_count, evidence[8]` — **لا** magic، **لا** نوع أمر، **لا** انزلاق: هذه قرارات بوابة |
+| `GatewayAck` | `bool ok; int code; ulong ticket; double fill_price; int gateway_reason;` |
+| `Transaction` | `ulong id; IntentKey key; OrderIntent intent; ENUM_GBE_TXN_STATE state; int reason; ulong ticket; double fill_price; datetime bar_time; long bar_index;` |
+| `ExecParams` | `enabled; max_open; timeout_bars; dedup_bars;` (كل القيم 0/false افتراضياً = غير مهيّأ ⇒ رفض) |
+
+`ENUM_GBE_TXN_STATE` (إضافي فقط): `NONE=0, PENDING=1, SENT=2, ACCEPTED=3, FILLED=4, REJECTED=5, EXPIRED=6`.
+`ENUM_GBE_EXEC_REASON` (إضافي فقط، 12 قيمة): `OK, DISABLED, NO_APPROVAL, NOT_CONFIGURED, BAD_INTENT,
+GATEWAY_REFUSED, GATEWAY_NOT_IMPLEMENTED, MAX_OPEN, DUPLICATE_INTENT, ID_EXHAUSTED, TIMEOUT, JOURNAL_FULL`.
+
+## 3. البوابات (Gateway)
+
+`class CGBE_Gateway` — صنف أساس بلا دوال افتراضية خالصة (MQL5 لا يدعمها)، كل دالة تُرجع `false`
+مع رمز `GATEWAY_NOT_IMPLEMENTED`. لا `OrderSend` في المستودع إطلاقاً.
+
+- `CDryRunGateway : CGBE_Gateway` — التنفيذ الوحيد المتاح: يسجّل النية في مصفوفة ثابتة (سعة 64)،
+  يمنح تذكرة تسلسلية داخلية (`1,2,3…`، لا وقت نظام)، يعيد `fill_price = intent.price`، ويحسب
+  عدد المراكز المفتوحة من سجلّه. لا لمس لأي شيء خارج الذاكرة.
+- `CLiveGateway : CGBE_Gateway` — **غير منفَّذ بقرار**: `Send` ترجع `false` برمز `GATEWAY_NOT_IMPLEMENTED`
+  وتطبع سطراً مرة واحدة. تشغيل `GBE_EXEC_AUTO` الحقيقي يحتاج تفويضاً منفصلاً ومراجعة وسيط.
+
+## 4. المعالجة والإخفاقات
+
+لكل شمعة، بعد `g_risk.Evaluate`:
+
+1. الطبقة مطفأة ⇒ `DISABLED`.
+2. `!risk.approved` ⇒ `NO_APPROVAL` (لا شيء ليُنفَّذ).
+3. `enabled=false` أو `timeout_bars<=0` أو `max_open<=0` ⇒ `NOT_CONFIGURED` (fail closed).
+4. النية غير صالحة (حجم ≤ 0، سعر ≤ 0، وقف ≤ 0، اتجاه غير اتجاهي) ⇒ `BAD_INTENT`.
+5. `open >= max_open` (من البوابة) ⇒ `MAX_OPEN`.
+6. نفس المفتاح (`bar_time, tf, kind, price, direction`) أُرسل قبل أقل من `dedup_bars` ⇒ `DUPLICATE_INTENT`.
+7. `gateway.Send` رجعت `false` ⇒ `GATEWAY_REFUSED` أو `GATEWAY_NOT_IMPLEMENTED` حسب رمز البوابة.
+8. نجاح ⇒ `PENDING` ثم `ACCEPTED`/`FILLED` حسب `ack`، والحالة تُسجَّل في اليومية.
+
+**المهلة:** في كل شمعة تُمرَّر `PENDING` أقدم من `timeout_bars` إلى `EXPIRED` برمز `TIMEOUT`
+— ولا تُعاد المحاولة تلقائياً (إعادة المحاولة قرار مالك لا افتراض).
+**اليومية:** مصفوفة ثابتة 64 مع مؤشر كتابة دائري. عند الامتلاء تُستبدل الأقدم ويُعدّ `overwritten`
+(تشخيص)، ولا تُخصص ذاكرة.
+**التذاكر:** عدّاد البوابة فقط؛ عند نفاده (`ulong` أقصى) ⇒ `ID_EXHAUSTED`.
+
+## 5. الحتمية والبصمة والإصدار
+
+- `#define GBE_EXEC_LOGIC_VERSION 1`.
+- بصمة مستقلة `ExecutionFingerprint()`: الإصدار + كل `ExecParams` + نوع البوابة.
+- بصمة حالة تراكمية `CTradeExecutor::Fp()`: بعد كل شمعة (السبب، الحالة، الحجم، السعر، عدد التذاكر…).
+- لا شيء يدخل البصمات القائمة، لا ملف أحداث، لا معرّفات أحداث.
+
+## 6. سطور السجل (جديدة فقط)
+
+```
+[EXEC] enabled | exec v=1 | gateway=%s | max_open=%d | timeout=%d bars | dedup=%d bars | exec config=%s
+[EXEC] bars=%I64d | intents=%I64d | filled=%I64d | rejected=%I64d | expired=%I64d | open=%d | last=ticket:%I64u state:%s reason:%s | fp=%s
+[EXEC] replay from store: MATCH | …        (المرحلة F)
+```
+عند تعطيل التنفيذ لا يُطبع أي سطر `[EXEC]`.
+
+## 7. الاختبارات — `Tests/TestExec.mq5`
+
+`TestExecInert` · `TestExecParams` · `TestExecBadIntent` · `TestExecMaxOpen` · `TestExecDuplicate` ·
+`TestExecGatewayRefusal` · `TestExecDryRun` (نية كاملة عبر البوابة الجافة: تذكرة، تعبئة، عدد مفتوح) ·
+`TestExecTimeout` · `TestExecJournal` (سعة 64 والاستبدال) · `TestExecProvenance` · `TestExecDeterminism`.
+
+## 8. قرارات غير محسومة (تفشل مغلقاً)
+
+1. **لا تنفيذ حقيقي في هذه المرحلة**: `CLiveGateway` ترفض. لا `OrderSend`، لا `CTrade`.
+2. **لا تعديل ولا إغلاق**: `Modify/Cancel` في الصنف الأساس ترجع `false` برمز `GATEWAY_NOT_IMPLEMENTED`؛
+   البوابة الجافة تنفّذ `Cancel` على سجلّها فقط (لاختبار الحالة).
+3. **لا تعبئة جزئية، لا انزلاق، لا عمولة**: التعبئة في البوابة الجافة بسعر النية حرفياً.
+4. **لا إعادة محاولة، لا تعويض (hedging)**.
+5. **`max_open` يعدّ ما تعرفه البوابة**؛ البوابة الجافة تعدّ نيّاتها المفتوحة، والحقيقية (غير المنفَّذة)
+   ستعدّ مراكز الرمز — يُعلن الفرق.
+6. **التذاكر ليست معرّفات أحداث**: لا تُكتب في السجل ولا تدخل بصمة الأحداث.
+7. اليومية تحتفظ بآخر 64 عملية فقط؛ ما قبلها يُستبدل ولا يُعدّ في أي فحص (تشخيص لا محاسبة).
+
+## 9. F7
+
+`Tests/TestExec.mq5` (جديد). لا ترويسة قائمة تغيّرت ⇒ `.ex5` الباقية لا تتغيّر.
+`GoldBattleEngine.mq5` يُلمس في المرحلة F فقط.
+
+## 10. ما بعد E
+
+المرحلة F: ربط EA (v1.20) + إعادة إنتاج Risk/Exec + اختبار تكامل شامل بمحرّك وهمي
+`Tests/TestIntegration.mq5` (Story→Control→Decision→Risk→Exec بلا منصّة).
