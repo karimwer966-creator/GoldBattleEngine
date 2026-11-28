@@ -1,5 +1,10 @@
 #property copyright "GoldBattleEngine"
 #property version   "1.20"
+// v1.20 (phase 6): قرار ← مخاطرة ← تنفيذ على الشمعة المغلقة.
+// الإرسال الحقيقي ممكن على حساب تجريبي فقط، ويحتاج ثلاثة مفاتيح معاً:
+//   InpExecMode=AUTO + InpExecReleaseLock=true + InpExecAllowRealSend=true
+// مع InpExecDemoOnly=true (افتراضي) يُرفض أي حساب حقيقي برمز NOT_DEMO.
+// بالافتراضيات (كلها مطفأة) لا يوجد إرسال ولا يتغيّر أي سطر من سطور النسخة السابقة.
 
 #include "Core/Types.mqh"
 #include "Core/Performance.mqh"
@@ -101,7 +106,7 @@ input int                InpRiskCooldownBars    = 0;       // تهدئة بين 
 input bool               InpRiskLogEveryBar     = false;   // سطر تشخيصي لكل شمعة
 
 // ---- طبقة التنفيذ (Execution) ----
-// لا إرسال حقيقي في هذه النسخة: القفل مطفأ افتراضياً و InpExecAllowRealSend=false.
+// الإرسال الحقيقي يحتاج المفاتيح الثلاثة معاً (AUTO + القفل + الإذن) وإلا فالبوابة جافة.
 // إشارة اختبار السباكة فقط (ليست استراتيجية ولا تدخل محرّك القرار).
 enum ENUM_GBE_TESTSIG
 {
@@ -114,7 +119,7 @@ input int                InpExecMaxOpen         = 0;       // أقصى ما تف
 input int                InpExecTimeoutBars     = 0;       // مهلة العملية بالشموع (0 = غير مهيّأ ⇒ رفض)
 input int                InpExecDedupBars       = 0;       // نافذة منع تكرار النية (0 = مطفأة)
 input bool               InpExecKillSwitch      = false;   // مفتاح إيقاف: يرفض كل شيء أولاً
-input bool               InpExecReleaseLock     = false;   // قفل الإفراج للبوابة الحقيقية (يجب أن يبقى false)
+input bool               InpExecReleaseLock     = false;   // قفل الإفراج (true فقط لاختبار تجريبي صريح)
 input bool               InpExecAllowRealSend   = false;   // إذن الإرسال الحقيقي (منفصل عن القفل)
 input bool               InpExecDemoOnly        = true;    // البوابة الحقيقية: حساب تجريبي فقط
 input ulong              InpExecMagic           = 0;       // معرّف الطلبات (0 = غير مهيّأ للبوابة الحقيقية)
