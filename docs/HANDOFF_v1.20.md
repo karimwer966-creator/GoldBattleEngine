@@ -1,0 +1,142 @@
+# تسليم حملة الاختبار — v1.20
+
+**كل الأرقام في هذا الملف متوقّعة (UNVERIFIED)**، مصدرها قراءة الكود لا تشغيله. لا يوجد في بيئة العمل
+MetaEditor ولا Strategy Tester. **لا يُعدّ شيء منها ناجحاً حتى تُلصق مخرجاته الفعلية.**
+
+---
+
+## 1. قائمة F7 (بالتبعية)
+
+| # | البرنامج | لماذا |
+|---|---|---|
+| 1 | `Tests/TestRisk.mq5` | ترويسات `Risk/*` |
+| 2 | `Tests/TestExec.mq5` | `ExecTypes/Gateway/TradeExecutor` |
+| 3 | `Tests/TestRecon.mq5` | ما سبق + `ExecLedger/RealGateway` |
+| 4 | `Tests/TestIntegration.mq5` | السلسلة كاملة |
+| 5 | `Tests/TestPerf.mq5` | المسار الساخن |
+| 6 | `Tests/TestStory.mq5` | احتياط (Decision يعتمد Story) |
+| 7 | `Tests/TestDecision.mq5` | احتياط |
+| 8 | `GoldBattleEngine.mq5` | التجميع النهائي |
+
+لا تُعِد ترجمة: TestControl · TestLevels · TestPhase2 · TestPhase3 · TestRejection · TestStructures ·
+TestFingerprint · TestPerformance (ترويساتها لم تتغيّر).
+
+## 2. الترتيب الإلزامي
+
+### 2.1 الترجمة
+F7 بالترتيب 1→8. المطلوب لصقه لكل برنامج: سطر MetaEditor (`0 errors, 0 warnings`) — أو نص الخطأ كاملاً.
+
+### 2.2 اختبارات الوحدة (Scripts، لا تحتاج حساباً)
+شغّل كل واحد من نافذة Navigator → Scripts. المطلوب لصقه: سطر الملخّص الأخير لكل سكربت.
+
+| السكربت | المتوقع (UNVERIFIED) |
+|---|---|
+| TestRisk | 14 مجموعة · ~148 فحصاً · **0 failures** |
+| TestExec | 13 مجموعة · ~110 فحوص · 0 failures |
+| TestRecon | 10 مجموعات · ~120 فحصاً · 0 failures |
+| TestIntegration | 4 مجموعات · 0 failures |
+| TestPerf | 2 سطر `[PERF] … us/bar` + 0 failures |
+
+### 2.3 تشغيل الأساس (لا سلوك جديد)
+Strategy Tester، **XAUUSD M5**، 2026.01.01 → 2026.11.27، وكل الطبقات مطفأة:
+`InpDecEnabled=false` · `InpRiskEnabled=false` · `InpExecEnabled=false` · `InpExecMode=DISABLED`.
+
+**فخّ التيستر (إلزامي):** أكّد أن البلوك يقول «started with inputs» وأن سطر Model = `1 minutes OHLC`.
+كل التشغيلات المرجعية السابقة كانت بهذا النموذج، وأي تغيير يجعل المقارنة بلا معنى.
+
+المتوقع حرفياً (ما عدا بند D2):
+- 75884 حدثاً · بصمة `EFAAEAF1CE71C0B0` · 3822/1757/2146/801 · 3339/3339/0/0 · END 3077/0
+- `[CONTROL] … 0.4067/BUYERS/26/8526/362/0` · `[STORY] opened=3077 ended=3077 active=0 fed=11603`
+- `[CONTROL] replay … MATCH` و`[STORY] replay … MATCH`
+- **جديد ومقصود (إصلاح D2):** سطر واحد `[DECISION] enabled | … | enabled=NO | …`
+- `[DECISION] replay from store: skipped (InpDecEnabled=false)` — سطر جديد (إصلاح D4)
+- **صفر** سطر `[RISK]` و**صفر** سطر `[EXEC]` و**صفر** `[DECISION] bar=`
+
+إن اختلف أي رقم غير السطرين الجديدين ⇒ **توقّف وأرسل اللوج**، لا تُكمل الحملة.
+
+### 2.4 القرار وحده
+`InpDecEnabled=true` + `InpStory=true` + `InpControl=true`، وسياسة واحدة على الأقل غير `NO_SIGNAL`
+(هذه **قرارك**، لا أخترعها). المتوقع:
+```
+[DECISION] enabled | decision v=1 | enabled=YES | broken_policy=<سياستك> | unbroken_policy=… | control=ignored | …
+[DECISION] bars=… setups=… buy=… sell=… | last=… | fp=<hex>
+[DECISION] replay from store: MATCH | …
+```
+
+### 2.5 المخاطرة وحدها
+`InpRiskEnabled=true` + قيم مالك صريحة: `InpRiskVolumeLots` · `InpRiskSlPoints` · `InpRiskMaxRiskMoney` ·
+`InpRiskMaxPositions`. المتوقع:
+```
+[RISK] enabled | risk v=1 | volume=… | sl=… pts | … | point=… tick=… tick_value=… stops_level=…
+[RISK] bars=… approved=… rejected=… | reason=… | fp=<hex>
+[RISK] replay from store: MATCH | records=… | bars=… | approved=… | rejected=… | fp=<hex>
+```
+
+### 2.6 التنفيذ على الوهمي (لا يُرسل شيئاً)
+`InpExecEnabled=true` + `InpExecMode=AUTO` (أو SIGNALS_ONLY) + `InpExecMaxOpen=1000` +
+`InpExecTimeoutBars=5` + ابقِ `InpExecReleaseLock=false` و`InpExecAllowRealSend=false`.
+المتوقع:
+```
+GoldBattleEngine: AUTO مطلوب، لكن الإرسال الحقيقي مقفول (release lock=OFF | allow real send=off) | …
+[EXEC] enabled | exec v=2 | requested_mode=GBE_EXEC_AUTO | gateway=dryrun | send=NO (no gateway can send) | fills=mock(in-memory) | …
+[EXEC] reconcile | gateway=dryrun | fills=mock(in-memory) | positions(magic+symbol)=0 | max_open=1000 | journal=0 | kill_switch=off
+[EXEC] bars=… | intents=… | filled=… (mock=… demo=0) | partial=… | rejected=… | expired=… | unknown=… | …
+[EXEC] replay from store: MATCH | …
+```
+يجب أن يكون `demo=0` دائماً في هذا الوضع، و`rejected=0` إن كانت المخاطرة توافق كل شمعة.
+
+### 2.7 بوابات الأمان (أربع تجارب قصيرة)
+| التجربة | الإعداد | المتوقع |
+|---|---|---|
+| KillSwitch | `InpExecKillSwitch=true` | كل الأسباب `KILL_SWITCH`، `intents=0`، صفر تعبئة |
+| SIGNALS_ONLY | `InpExecMode=1` | كل نية `DISABLED`، صفر تعبئة، سطر `[EXEC] mode=SIGNALS_ONLY …` |
+| ET التناقض | `InpExecEnabled=true` + `InpExecMode=0` | `INIT_PARAMETERS_INCORRECT` برسالة التناقض |
+| DemoOnly | `InpExecDemoOnly=false` | `INIT_PARAMETERS_INCORRECT` برسالة «لا تجاوز» |
+
+### 2.8 إعادة التشغيل
+شغّل مرة بـ `InpExecPersistState=true`، تأكّد من سطر
+`[EXEC] restart state saved | floor bar=N | identity=<hex> | file=GBE_exec_state.bin`، ثم أعد التشغيل
+وانتظر `[EXEC] restart state loaded | …`. ثم غيّر `InpExecMaxOpen` وأعد التشغيل: يجب أن يظهر
+`restart state ignored: written by another configuration`.
+
+## 3. ما يجب أن تلصقه (بالحرف)
+
+1. سطور ترجمة F7 الثمانية.
+2. سطر ملخّص كل سكربت اختبار (`Tests run … failed …`).
+3. لوج تشغيل الأساس من `GoldBattleEngine … v1.20` إلى آخر `[STORY] replay`.
+4. لوجات 2.4 و2.5 و2.6 كاملة.
+5. مخرجات 2.7 و2.8.
+
+## 4. الحساب التجريبي — بعد اجتياز ما فوق وبإذنك
+
+**قبل أي شيء أحتاج قراراتك (لن أخترعها):**
+
+| المدخل | المطلوب منك |
+|---|---|
+| `InpDecBrokenPolicy` / `InpDecUnbrokenPolicy` | سياسة القرار (BUY/SELL/NO_SIGNAL لكل حالة قصة) |
+| `InpDecRequireControl` | 0 = تجاهل، 1 = فيتو موافقة السيطرة |
+| `InpRiskVolumeLots` | حجم اللوت |
+| `InpRiskSlPoints` / `InpRiskTpPoints` | الوقف والهدف بالنقاط |
+| `InpRiskMaxRiskMoney` / `InpRiskMaxPositions` | سقف المخاطرة وعدد المراكز |
+| `InpExecMaxOpen` / `InpExecTimeoutBars` / `InpExecDedupBars` | حدود التنفيذ |
+| `InpExecDeviationPts` / `InpExecFilling` | انحراف الإرسال وطريقة التعبئة |
+| `InpExecMagic` | معرّف الإرسال (≠ 0) |
+| `InpTestSignal` | 0 لاستراتيجيتك، 1 لإشارة سباكة بالتناوب |
+
+**الشروط البنيوية (غير قابلة للتفاوض في هذه النسخة):**
+- الإرسال يحتاج `InpExecMode=AUTO` + `InpExecReleaseLock=true` + `InpExecAllowRealSend=true`
+  + `InpExecPersistState=true` (وإلا رفضت التهيئة).
+- `InpExecDemoOnly` يجب أن يبقى `true`؛ إطفاؤه يمنع التهيئة.
+- نوع الحساب يُقرأ **قبل كل إرسال**؛ REAL/CONTEST/مجهول ⇒ `NOT_DEMO`.
+- كل تعبئة تُصنَّف في اللوج: `mocK` (وهمية) أو `demo` (وسيط). `demo=0` في كل تجارب ما قبل الحساب التجريبي.
+
+**لا أرسل أوامر بنفسي، ولن أشغّل تشغيلاً تجريبياً نيابةً عنك.**
+
+## 5. حدود معلنة
+
+1. لا إدارة مراكز (لا تعديل/إغلاق/جزئي)؛ الإغلاق الوحيد SL/TP عند الوسيط.
+2. لا تكملة تعبئة جزئية؛ `PARTIAL` حالة نهائية.
+3. إعادة الإنتاج لا تغطي إجابات الوسيط ولا حالة الحساب المتغيّرة.
+4. الأدلة مقتطعة عند 8 (تُسقَط أحدث معرّفات Control).
+5. `InpRiskMaxPositions` على لقطة مجمّدة؛ السقف الفعلي `InpExecMaxOpen`.
+6. الوقف ليس ضماناً لأقصى خسارة.
