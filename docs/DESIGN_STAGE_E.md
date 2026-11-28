@@ -25,11 +25,11 @@
 | `OrderIntent` | `symbol_key, direction, volume, price, sl_price, tp_price, bar_time, tf, kind, story_first_id, story_last_id, evidence_count, evidence[8]` — **لا** magic، **لا** نوع أمر، **لا** انزلاق: هذه قرارات بوابة |
 | `GatewayAck` | `bool ok; int code; ulong ticket; double fill_price; int gateway_reason;` |
 | `Transaction` | `ulong id; IntentKey key; OrderIntent intent; ENUM_GBE_TXN_STATE state; int reason; ulong ticket; double fill_price; datetime bar_time; long bar_index;` |
-| `ExecParams` | `enabled; max_open; timeout_bars; dedup_bars;` (كل القيم 0/false افتراضياً = غير مهيّأ ⇒ رفض) |
+| `ExecParams` | `enabled; gateway; max_open; timeout_bars; dedup_bars;` (كل القيم 0/false افتراضياً = غير مهيّأ ⇒ رفض) |
 
 `ENUM_GBE_TXN_STATE` (إضافي فقط): `NONE=0, PENDING=1, SENT=2, ACCEPTED=3, FILLED=4, REJECTED=5, EXPIRED=6`.
 `ENUM_GBE_EXEC_REASON` (إضافي فقط، 12 قيمة): `OK, DISABLED, NO_APPROVAL, NOT_CONFIGURED, BAD_INTENT,
-GATEWAY_REFUSED, GATEWAY_NOT_IMPLEMENTED, MAX_OPEN, DUPLICATE_INTENT, ID_EXHAUSTED, TIMEOUT, JOURNAL_FULL`.
+GATEWAY_REFUSED, GATEWAY_NOT_IMPLEMENTED, GATEWAY_MISMATCH, MAX_OPEN, DUPLICATE_INTENT, ID_EXHAUSTED, TIMEOUT`.
 
 ## 3. البوابات (Gateway)
 
@@ -55,10 +55,13 @@ GATEWAY_REFUSED, GATEWAY_NOT_IMPLEMENTED, MAX_OPEN, DUPLICATE_INTENT, ID_EXHAUST
 7. `gateway.Send` رجعت `false` ⇒ `GATEWAY_REFUSED` أو `GATEWAY_NOT_IMPLEMENTED` حسب رمز البوابة.
 8. نجاح ⇒ `PENDING` ثم `ACCEPTED`/`FILLED` حسب `ack`، والحالة تُسجَّل في اليومية.
 
-**المهلة:** في كل شمعة تُمرَّر `PENDING` أقدم من `timeout_bars` إلى `EXPIRED` برمز `TIMEOUT`
-— ولا تُعاد المحاولة تلقائياً (إعادة المحاولة قرار مالك لا افتراض).
-**اليومية:** مصفوفة ثابتة 64 مع مؤشر كتابة دائري. عند الامتلاء تُستبدل الأقدم ويُعدّ `overwritten`
-(تشخيص)، ولا تُخصص ذاكرة.
+**المهلة:** في كل شمعة تُمرَّر `PENDING/SENT/ACCEPTED` الأقدم من `timeout_bars` إلى `EXPIRED` برمز
+`TIMEOUT`، **ويُلغى تذكرتها عند البوابة** (`Cancel`) حتى يتحرّر مكانها — ولا تُعاد المحاولة تلقائياً
+(إعادة المحاولة قرار مالك لا افتراض). فشل الإلغاء لا يوقف التقدّم: العملية تبقى `EXPIRED` و`max_open`
+يبقى الحامي.
+**اليومية:** مصفوفة ثابتة 64 بمؤشر دائري. عند الامتلاء يُستبدل الأقدم ويُعدّ `overwritten`
+(تشخيص، يدخل بصمة الحالة فلا يختفي شيء بصمت). لا تخصيص ذاكرة، ولا رفض بسبب امتلاء اليومية لأنها
+تشخيص لا قرار.
 **التذاكر:** عدّاد البوابة فقط؛ عند نفاده (`ulong` أقصى) ⇒ `ID_EXHAUSTED`.
 
 ## 5. الحتمية والبصمة والإصدار
@@ -92,8 +95,10 @@ GATEWAY_REFUSED, GATEWAY_NOT_IMPLEMENTED, MAX_OPEN, DUPLICATE_INTENT, ID_EXHAUST
 4. **لا إعادة محاولة، لا تعويض (hedging)**.
 5. **`max_open` يعدّ ما تعرفه البوابة**؛ البوابة الجافة تعدّ نيّاتها المفتوحة، والحقيقية (غير المنفَّذة)
    ستعدّ مراكز الرمز — يُعلن الفرق.
-6. **التذاكر ليست معرّفات أحداث**: لا تُكتب في السجل ولا تدخل بصمة الأحداث.
-7. اليومية تحتفظ بآخر 64 عملية فقط؛ ما قبلها يُستبدل ولا يُعدّ في أي فحص (تشخيص لا محاسبة).
+6. **`gateway` في `ExecParams` يجب أن يطابق نوع البوابة المُمرَّرة** وإلا `GATEWAY_MISMATCH` (فشل مغلق
+   ضد خطأ ربط في EA).
+7. **التذاكر ليست معرّفات أحداث**: لا تُكتب في السجل ولا تدخل بصمة الأحداث.
+8. اليومية تحتفظ بآخر 64 عملية فقط؛ ما قبلها يُستبدل ولا يُعدّ في أي فحص (تشخيص لا محاسبة).
 
 ## 9. F7
 
