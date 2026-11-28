@@ -1,0 +1,300 @@
+//+------------------------------------------------------------------+
+//| RiskManager.mqh                                                  |
+//| GoldBattleEngine - Stage D (risk layer), pure logic.             |
+//|                                                                  |
+//| One call per closed bar, AFTER the decision of that bar.         |
+//| Reads nothing but its inputs: a RiskRequest (copied out of       |
+//| DecisionResult by the caller), a SymbolSpec and an               |
+//| AccountSnapshot. No terminal call, no clock, no allocation,      |
+//| no event written, no id consumed.                                |
+//|                                                                  |
+//| The layer answers two things only: APPROVED (with the exact      |
+//| numbers the owner's inputs imply) or REFUSED (with one reason    |
+//| code). It never invents a volume, a stop, a budget or a cap:     |
+//| a missing input is a refusal, not a default.                     |
+//|                                                                  |
+//| Fixed check order (see docs/DESIGN_STAGE_D.md section 3); any    |
+//| change to it changes results and must raise the logic version.   |
+//+------------------------------------------------------------------+
+#ifndef GBE_RISK_MANAGER_MQH
+#define GBE_RISK_MANAGER_MQH
+
+#include "RiskTypes.mqh"
+
+class CRiskManager
+{
+private:
+   RiskParams   m_p;
+   RiskResult   m_result;
+   long         m_bars;
+   long         m_approved;
+   long         m_rejected;
+   long         m_reason[GBE_RISK_MAX_REASONS];
+   long         m_last_ok_bar;      // -1 = none yet
+   ulong        m_fp;
+
+   // Duplicate-level registry: fixed array, oldest dropped when full.
+   ENUM_TIMEFRAMES m_reg_tf[GBE_RISK_REG_CAP];
+   int             m_reg_kind[GBE_RISK_REG_CAP];
+   double          m_reg_price[GBE_RISK_REG_CAP];
+   long            m_reg_bar[GBE_RISK_REG_CAP];
+   int             m_reg_n;
+
+   int TfIndex(const ENUM_TIMEFRAMES tf) const
+   {
+      switch(tf)
+      {
+         case PERIOD_D1:  return 0;
+         case PERIOD_H4:  return 1;
+         case PERIOD_H1:  return 2;
+         case PERIOD_M15: return 3;
+         case PERIOD_M5:  return 4;
+         default:         return -1;
+      }
+   }
+
+   void MixU(const ulong v)
+   {
+      m_fp ^= v;
+      m_fp *= (ulong)1099511628211;
+   }
+
+   void MixBar()
+   {
+      MixU((ulong)(uint)GBE_RISK_LOGIC_VERSION);
+      MixU(m_result.approved ? (ulong)1 : (ulong)0);
+      MixU((ulong)(uint)m_result.reason);
+      MixU((ulong)(uint)(m_result.direction + 1));
+      MixU((ulong)(uint)(TfIndex(m_result.tf) + 1));
+      MixU((ulong)(uint)(m_result.kind + 2));
+      MixU((ulong)(long)MathRound(m_result.volume * 1000000.0));
+      MixU((ulong)(long)MathRound(m_result.risk_money * 100.0));
+      MixU((ulong)m_approved);
+      MixU((ulong)m_bars);
+   }
+
+   void ResetHash()
+   {
+      m_fp = (((ulong)0xCBF29CE4) << 32) | (ulong)0x84222325;   // FNV-1a 64 basis
+      MixU((ulong)(uint)GBE_RISK_LOGIC_VERSION);
+      MixU(m_p.enabled ? (ulong)1 : (ulong)0);
+      MixU((ulong)(long)MathRound(m_p.volume_lots * 1000000.0));
+      MixU((ulong)(uint)m_p.sl_points);
+      MixU((ulong)(uint)m_p.tp_points);
+      MixU((ulong)(long)MathRound(m_p.max_risk_money * 100.0));
+      MixU((ulong)(uint)m_p.max_positions);
+      MixU((ulong)(long)MathRound(m_p.max_margin_pct * 1000000.0));
+      MixU((ulong)(uint)m_p.dup_window_bars);
+      MixU((ulong)(uint)m_p.cooldown_bars);
+   }
+
+   // One refusal: no partial result is left behind.
+   void EndBar(const int reason)
+   {
+      m_result.approved = false;
+      m_result.reason = reason;
+      m_result.volume = 0.0;
+      m_result.sl_price = 0.0;
+      m_result.tp_price = 0.0;
+      m_result.risk_money = 0.0;
+      m_result.risk_pct = 0.0;
+      m_result.margin_required = 0.0;
+      m_reason[reason]++;
+      m_rejected++;
+      MixBar();
+   }
+
+   void CopyEvidence(const RiskRequest &req)
+   {
+      const int n = (req.evidence_count < GBE_RISK_MAX_EVIDENCE) ? req.evidence_count : GBE_RISK_MAX_EVIDENCE;
+      m_result.evidence_count = n;
+      for(int i = 0; i < n; i++) m_result.evidence[i] = req.evidence[i];
+   }
+
+   // Volume must be a whole number of steps. The tolerance below only absorbs
+   // floating-point representation (0.3 / 0.1 is not 3 exactly); it is not a
+   // trading threshold and it is used nowhere else.
+   bool StepAligned(const double v, const double step, double &snapped) const
+   {
+      if(!(step > 0.0)) return false;
+      const long steps = (long)MathRound(v / step);
+      if(steps < 1) return false;
+      snapped = (double)steps * step;
+      return (MathAbs(v - snapped) <= step * 1e-9);
+   }
+
+   // Nominal loss if the stop is hit. Pure arithmetic on owner inputs.
+   double MoneyRisk(const double volume, const int sl_points, const SymbolSpec &spec) const
+   {
+      const double distance = (double)sl_points * spec.point;
+      const double ticks    = distance / spec.tick_size;
+      return ticks * spec.tick_value * volume;
+   }
+
+   bool DuplicateFound(const ENUM_TIMEFRAMES tf, const int kind, const double price, const long bar) const
+   {
+      if(m_p.dup_window_bars <= 0) return false;
+      for(int i = 0; i < m_reg_n; i++)
+      {
+         if(m_reg_tf[i] != tf) continue;
+         if(m_reg_kind[i] != kind) continue;
+         if(m_reg_price[i] != price) continue;    // exact: copied from the same story
+         if(bar - m_reg_bar[i] < (long)m_p.dup_window_bars) return true;
+      }
+      return false;
+   }
+
+   void Register(const ENUM_TIMEFRAMES tf, const int kind, const double price, const long bar)
+   {
+      int idx = 0;
+      if(m_reg_n < GBE_RISK_REG_CAP)
+      {
+         idx = m_reg_n;
+         m_reg_n++;
+      }
+      else
+      {
+         for(int i = 1; i < GBE_RISK_REG_CAP; i++)
+         {
+            m_reg_tf[i - 1] = m_reg_tf[i];
+            m_reg_kind[i - 1] = m_reg_kind[i];
+            m_reg_price[i - 1] = m_reg_price[i];
+            m_reg_bar[i - 1] = m_reg_bar[i];
+         }
+         idx = GBE_RISK_REG_CAP - 1;
+      }
+      m_reg_tf[idx] = tf;
+      m_reg_kind[idx] = kind;
+      m_reg_price[idx] = price;
+      m_reg_bar[idx] = bar;
+   }
+
+public:
+   CRiskManager() { m_p.Reset(); Reset(); }
+
+   bool Init(const RiskParams &p)
+   {
+      if(!p.Valid()) return false;
+      m_p = p;
+      Reset();
+      return true;
+   }
+
+   void Reset()
+   {
+      m_result.Reset();
+      m_bars = 0;
+      m_approved = 0;
+      m_rejected = 0;
+      ArrayInitialize(m_reason, 0);
+      m_last_ok_bar = -1;
+      m_reg_n = 0;
+      for(int i = 0; i < GBE_RISK_REG_CAP; i++)
+      {
+         m_reg_tf[i] = PERIOD_CURRENT;
+         m_reg_kind[i] = 0;
+         m_reg_price[i] = 0.0;
+         m_reg_bar[i] = -1;
+      }
+      ResetHash();
+   }
+
+   // Called once per closed bar, after that bar's decision.
+   void Evaluate(const RiskRequest &req, const SymbolSpec &spec, const AccountSnapshot &acct)
+   {
+      m_bars++;
+      const long bar = m_bars - 1;
+
+      m_result.Reset();
+      m_result.bar_time = req.bar_time;
+      m_result.direction = req.direction;
+      m_result.tf = req.tf;
+      m_result.kind = req.kind;
+      m_result.price = req.price;
+      m_result.story_first_id = req.story_first_id;
+      m_result.story_last_id = req.story_last_id;
+      CopyEvidence(req);
+
+      // 1..2: is there anything to measure at all
+      if(!m_p.enabled)                       { EndBar(GBE_RISK_R_DISABLED); return; }
+      if(!req.has_candidate ||
+         (req.direction != GBE_BUY && req.direction != GBE_SELL))
+                                             { EndBar(GBE_RISK_R_NO_REQUEST); return; }
+      // 3..4: the owner's own numbers must exist, a stop is mandatory
+      if(m_p.volume_lots <= 0.0 || m_p.max_risk_money <= 0.0 || m_p.max_positions <= 0)
+                                             { EndBar(GBE_RISK_R_NOT_CONFIGURED); return; }
+      if(m_p.sl_points <= 0)                 { EndBar(GBE_RISK_R_NO_STOP); return; }
+      // 5..6: the environment must be usable
+      if(!spec.Ok())                         { EndBar(GBE_RISK_R_BAD_SPEC); return; }
+      if(!(acct.equity > 0.0))               { EndBar(GBE_RISK_R_ACCOUNT_INVALID); return; }
+      // 7..9: volume validity (no clamping: a wrong volume is refused, never adjusted)
+      if(m_p.volume_lots < spec.volume_min)  { EndBar(GBE_RISK_R_VOLUME_BELOW_MIN); return; }
+      if(m_p.volume_lots > spec.volume_max)  { EndBar(GBE_RISK_R_VOLUME_ABOVE_MAX); return; }
+      double vol = 0.0;
+      if(!StepAligned(m_p.volume_lots, spec.volume_step, vol))
+                                             { EndBar(GBE_RISK_R_VOLUME_NOT_STEP); return; }
+      // 10: broker distance rules
+      if((long)m_p.sl_points < (long)spec.stops_level)
+                                             { EndBar(GBE_RISK_R_STOP_TOO_CLOSE); return; }
+      // 11..12: frequency rules, both off by default
+      if(m_p.cooldown_bars > 0 && m_last_ok_bar >= 0 &&
+         (bar - m_last_ok_bar) < (long)m_p.cooldown_bars)
+                                             { EndBar(GBE_RISK_R_COOLDOWN); return; }
+      if(DuplicateFound(req.tf, req.kind, req.price, bar))
+                                             { EndBar(GBE_RISK_R_DUPLICATE_LEVEL); return; }
+      // 13: the owner's money budget, exact comparison (equal is accepted)
+      const double risk = MoneyRisk(vol, m_p.sl_points, spec);
+      if(risk > m_p.max_risk_money)          { EndBar(GBE_RISK_R_RISK_OVER_BUDGET); return; }
+      // 14: position cap
+      if(acct.open_positions >= m_p.max_positions)
+                                             { EndBar(GBE_RISK_R_MAX_POSITIONS); return; }
+      // 15..16: margin, only when the owner switched it on
+      if(m_p.max_margin_pct > 0.0)
+      {
+         if(!(acct.margin_required > 0.0))   { EndBar(GBE_RISK_R_MARGIN_UNKNOWN); return; }
+         if(acct.margin_required > acct.equity * m_p.max_margin_pct)
+                                             { EndBar(GBE_RISK_R_MARGIN_OVER); return; }
+      }
+
+      // Approved: every number below is a function of the inputs above.
+      m_result.approved = true;
+      m_result.reason = GBE_RISK_R_OK;
+      m_result.volume = vol;
+      m_result.risk_money = risk;
+      m_result.risk_pct = risk / acct.equity;
+      m_result.margin_required = acct.margin_required;
+      const double dist  = (double)m_p.sl_points * spec.point;
+      const double tdist = (double)m_p.tp_points * spec.point;
+      if(req.direction == GBE_BUY)
+      {
+         m_result.sl_price = req.price - dist;
+         m_result.tp_price = (m_p.tp_points > 0) ? (req.price + tdist) : 0.0;
+      }
+      else
+      {
+         m_result.sl_price = req.price + dist;
+         m_result.tp_price = (m_p.tp_points > 0) ? (req.price - tdist) : 0.0;
+      }
+      m_approved++;
+      m_reason[GBE_RISK_R_OK]++;
+      m_last_ok_bar = bar;
+      Register(req.tf, req.kind, req.price, bar);
+      MixBar();
+   }
+
+   RiskResult Result() const { return m_result; }
+   RiskParams Params() const { return m_p; }
+   ulong Fp()    const { return m_fp; }
+   long  Bars()  const { return m_bars; }
+   long  Approved() const { return m_approved; }
+   long  Rejected() const { return m_rejected; }
+   long  LastOkBar() const { return m_last_ok_bar; }
+   bool  Enabled() const { return m_p.enabled; }
+   long  ReasonCount(const int r) const
+   {
+      if(r < 0 || r >= GBE_RISK_MAX_REASONS) return 0;
+      return m_reason[r];
+   }
+};
+
+#endif
