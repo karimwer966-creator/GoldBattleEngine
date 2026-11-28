@@ -1,0 +1,113 @@
+# دليل الاختبار على حساب تجريبي — v1.20
+
+**ما يفعله هذا الدليل:** يجعلك ترى المحرّك كاملاً (MarketData → Levels/Battle → Control/Story →
+Decision → Risk → Execution → الوسيط) يعمل على **حساب تجريبي حقيقي**، بأوامر حقيقية على الخادم التجريبي.
+
+**ما لا يفعله:** لا يعطيك استراتيجية. اتجاه الصفقات في هذا الاختبار **بالتناوب** (شمعة صاعدة الاتجاه،
+والتي بعدها معاكس) لمجرد إثبات أن السباكة تعمل. هذا **اختبار أسلاك، لا استراتيجية**، ولا يجوز قياس أداء عليه.
+
+---
+
+## 1. الملفات التي يجب نسخها (بنفس الشجرة)
+
+```
+MQL5/Experts/GoldBattleEngine/
+   GoldBattleEngine.mq5
+   Core/            (كما هي)
+   DataStructures/  (كما هي)
+   Intelligence/    (كما هي)
+   Risk/            RiskTypes.mqh  RiskManager.mqh  RiskAdapter.mqh
+   Execution/       ExecTypes.mqh  Gateway.mqh  RealGateway.mqh  TradeExecutor.mqh
+                    ExecLedger.mqh  ExecState.mqh
+```
+
+`Risk/` و`Execution/` **جديدتان**: إن لم تُنسخا فلن تُترجم النسخة أصلاً.
+
+## 2. الترجمة (F7) — بهذا الترتيب
+
+```
+1  Tests/TestRisk.mq5
+2  Tests/TestExec.mq5
+3  Tests/TestRecon.mq5
+4  Tests/TestIntegration.mq5
+5  Tests/TestPerf.mq5
+6  Tests/TestStory.mq5
+7  Tests/TestDecision.mq5
+8  GoldBattleEngine.mq5
+```
+صفر أخطاء وصفر تحذيرات. **لا تُترجم الاختبارات القديمة** (TestControl/TestLevels/TestPhase2/...) لأن
+ترويساتها لم تتغيّر.
+
+## 3. التحضير على المنصّة
+
+1. افتح **حساباً تجريبياً** (Demo) وسجّل الدخول. الحساب الحقيقي مرفوض تلقائياً برمز `NOT_DEMO`.
+2. افتح شارت **XAUUSD، إطار M5**. (المحرّك يرفض أي رمز غير XAU.)
+3. زر **Algo Trading** أخضر، وفي خصائص الإكسبيرت ✔ «Allow Algo Trading».
+4. انسخ `Presets/GoldBattleEngine_demo_test.set` إلى `MQL5/Presets/`، ثم في نافذة الإكسبيرت:
+   **Load** ← الملف. تأكّد أن كل الحقول ظهرت بالقيم (22 مدخلاً جديداً).
+5. **قبل الضغط OK**، راجع هذه الستة فقط:
+
+| المدخل | القيمة في الملف | لماذا |
+|---|---|---|
+| `InpExecMode` | `2` (AUTO) | بدون AUTO لا يوجد إرسال |
+| `InpExecReleaseLock` | `true` | قفل الإفراج |
+| `InpExecAllowRealSend` | `true` | إذن الإرسال |
+| `InpExecDemoOnly` | `true` | **لا تجاوز**: إطفاؤه يمنع التهيئة أصلاً |
+| `InpExecPersistState` | `true` | إلزامي للإرسال: بلا أرضية محفوظة يُرفض التشغيل |
+| `InpExecMaxOpen` | `2` | سقف المراكز المفتوحة لهذا الإكسبيرت |
+| `InpTestSignal` + `InpTestSignalAck` | `1` + `true` | إشارة اختبار السباكة |
+
+## 4. السطور التي يجب أن تراها بالترتيب
+
+```
+GoldBattleEngine v1.20 (phase 6) ...                      ← البانر
+[STORE] ...
+[RISK] enabled | risk v=1 | volume=0.01 | sl=500 pts | tp=1000 pts | max_risk=100.00 | ...
+[TEST] signal mode is ON | candidates are synthetic (alternating direction) | this is a wiring self-test, NOT a strategy
+[EXEC] real gateway preflight: OK | account=<شركة الوسيط> | demo_only=ON | magic=20261128 | deviation=30 pts | filling=0 | a send would be allowed
+[EXEC] enabled | exec v=1 | requested_mode=GBE_EXEC_AUTO | gateway=real(released) | send=YES | release_lock=ON | allow_real_send=on | ...
+[RISK] bar=... approved=YES reason=OK dir=BUY volume=0.01 sl:... risk:...
+[EXEC] bar=... reason=OK intents=1 filled=1 rejected=0 open=1
+```
+
+ثم في تبويب **Trade** بالمنصّة: أمر بسيط (Market) على XAUUSD، حجم `0.01`، **تعليق يبدأ بـ `GBE `**،
+و SL/TP مضبوطان من الوسيط. هذا هو الدليل على أن الأمر وصل الخادم فعلاً.
+
+## 5. عند الإيقاف
+
+| الحالة | الإجراء | الأثر |
+|---|---|---|
+| إيقاف فوري للإرسال الجديد | `InpExecKillSwitch=true` (يتطلب إعادة تحميل الإكسبيرت) أو إزالة الإكسبيرت من الشارت | كل طلب جديد يُرفض `KILL_SWITCH`؛ **المراكز القائمة لا تُغلق** |
+| إغلاق المراكز | يدوياً من المنصّة (أو انتظار SL/TP) | المحرّك لا يدير المراكز بعد |
+| عودة إلى الوضع الآمن | `InpExecReleaseLock=false` و`InpExecAllowRealSend=false` و`InpExecMode=0` | لا إرسال، وتعود بوابة `dryrun` |
+
+## 6. إن لم يُرسل شيء: جدول التشخيص
+
+| السطر/السبب | المعنى | الإصلاح |
+|---|---|---|
+| `preflight: refused=REAL_SEND_LOCKED` | أحد مفتاحي الإرسال مطفأ أو AUTO غير مختار | راجع §3.5 |
+| `TRADE_NOT_ALLOWED` | الزر الأحمر / الحساب لا يسمح / الخادم يمنع الخبراء | فعّل Algo Trading، راجع الوسيط |
+| `NOT_DEMO` | `InpExecDemoOnly=true` والحساب ليس تجريبياً | سجّل الدخول على حساب تجريبي |
+| `SYMBOL_TRADE_DISABLED` | الرمز ليس في Market Watch أو التداول مغلق | أضف الرمز، انتظر الافتتاح |
+| `PREFLIGHT_FAILED` + `[GW] refused before sending: ...` | السعر/الوقف/الحجم/الهامش لا يصلح | اقرأ نص الرفض حرفياً |
+| `NOT_CONFIGURED` | `InpExecMaxOpen=0` أو `TimeoutBars=0` أو `Magic=0` | اضبطها |
+| `MAX_OPEN` | بلغت `InpExecMaxOpen` مراكز مفتوحة | أغلق مركزاً أو ارفع السقف |
+| `DUPLICATE_INTENT` | نفس (المستوى/الاتجاه) داخل `InpExecDedupBars` | اتركه 0 أو ارفع النافذة |
+| `IDENTITY_REPLAY` | نفس القرار سبق تنفيذه (أو أرضية استئناف) | طبيعي بعد إعادة تشغيل؛ لا تفعل شيئاً |
+| `NO_APPROVAL` | المخاطرة رفضت (حجم/وقف/ميزانية/هامش) | `InpRiskLogEveryBar=true` يبيّن السبب |
+
+## 7. حدود يجب أن تعرفها قبل التشغيل
+
+1. **لا استراتيجية**: الإشارة بالتناوب. الغرض إثبات أن الطلب يصل ويُسجّل ويُتابع.
+2. **لا إدارة مراكز**: لا تتبّع ولا إغلاق جزئي ولا تعديل. الإغلاق الوحيد هو SL/TP عند الوسيط.
+3. **`InpRiskMaxPositions` تُقاس على لقطة مجمّدة** (حالة الحساب عند التهيئة)؛ السقف الفعلي أثناء
+   التشغيل هو `InpExecMaxOpen` على المراكز التي يملكها هذا الإكسبيرت (magic + رمز).
+4. **إعادة الإنتاج**: `[RISK] replay ... MATCH` يعمل؛ `[EXEC] replay` يُتخطّى صراحةً عند البوابة
+   الحقيقية (سيُطبع `skipped (real gateway selected...)`).
+5. **نوع الحساب يُقرأ قبل كل إرسال**: REAL أو CONTEST أو نوع مجهول ⇒ رفض `NOT_DEMO`، والنص يقول السبب.
+6. **كل تعبئة مصنّفة في اللوج**: `filled=… (mock=… demo=…)`. في أي تشغيل بلا حساب تجريبي يجب أن يكون `demo=0`.
+7. **التيستر لا يرسل إلى خادم تجريبي**: Strategy Tester يعمل ببيانات تاريخية ولا يتصل بحسابك.
+   اختبار الحساب التجريبي = شارت حي + حساب Demo. وفي التيستر تبقى البوابة `dryrun` (رسائل فقط).
+8. **معرّف magic** `20261128` في الملف هو قيمة اختبار؛ غيّرها إن كان لديك إكسبيرت آخر.
+9. **قيم الحجم/الوقف/الهدف في الملف هي قيم اختبار سباكة**، لا استراتيجية ولا حدود مخاطرة معتمدة؛
+   استبدلها بقراراتك قبل أي تشغيل تريد قياس نتائجه.

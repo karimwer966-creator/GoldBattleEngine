@@ -1,0 +1,224 @@
+//+------------------------------------------------------------------+
+//| RiskTypes.mqh                                                    |
+//| GoldBattleEngine - Stage D (risk layer): data contract only.     |
+//|                                                                  |
+//| POD structures only: no string, no dynamic array, so every one   |
+//| of them can be copied by value and compared field by field.      |
+//|                                                                  |
+//| This file contains NO trading rule and NO default that could     |
+//| trade: every financial field starts at 0 / false, which the      |
+//| manager treats as "not configured" and answers with a refusal.   |
+//+------------------------------------------------------------------+
+#ifndef GBE_RISK_TYPES_MQH
+#define GBE_RISK_TYPES_MQH
+
+#include "../Core/Types.mqh"
+#include "../Intelligence/BattleCommon.mqh"   // GBE_LEVEL_RESISTANCE / GBE_LEVEL_SUPPORT, GBE_NTF
+
+// Raised whenever Risk changes its RESULTS (not its logs).
+#define GBE_RISK_LOGIC_VERSION   1
+#define GBE_RISK_MAX_EVIDENCE    8      // capacity, not a tunable
+#define GBE_RISK_MAX_REASONS    19      // number of ENUM_GBE_RISK_REASON values
+#define GBE_RISK_REG_CAP        16      // duplicate-level registry capacity (fixed)
+
+// Append-only: these numbers are printed in the log and in tests.
+// Never reorder, never reuse, never change the meaning of an existing value.
+enum ENUM_GBE_RISK_REASON
+{
+   GBE_RISK_R_OK               = 0,   // approved
+   GBE_RISK_R_DISABLED         = 1,   // layer switched off
+   GBE_RISK_R_NO_REQUEST       = 2,   // no candidate / not a directional one
+   GBE_RISK_R_NOT_CONFIGURED   = 3,   // volume, budget or position cap left at 0
+   GBE_RISK_R_NO_STOP          = 4,   // sl_points <= 0: risk cannot be measured
+   GBE_RISK_R_BAD_SPEC         = 5,   // symbol specification unusable
+   GBE_RISK_R_ACCOUNT_INVALID  = 6,   // equity <= 0
+   GBE_RISK_R_VOLUME_BELOW_MIN = 7,
+   GBE_RISK_R_VOLUME_ABOVE_MAX = 8,
+   GBE_RISK_R_VOLUME_NOT_STEP  = 9,
+   GBE_RISK_R_STOP_TOO_CLOSE   = 10,  // sl_points < broker stops level
+   GBE_RISK_R_COOLDOWN         = 11,
+   GBE_RISK_R_DUPLICATE_LEVEL  = 12,
+   GBE_RISK_R_RISK_OVER_BUDGET = 13,
+   GBE_RISK_R_MAX_POSITIONS    = 14,
+   GBE_RISK_R_MARGIN_UNKNOWN   = 15,  // margin check on, margin required unknown
+   GBE_RISK_R_MARGIN_OVER      = 16,
+   GBE_RISK_R_EXPOSURE_OVER    = 17,  // optional cumulative budget exceeded
+   GBE_RISK_R_EXPOSURE_UNKNOWN = 18   // optional gate on, open exposure unknown
+};
+
+// Everything the risk maths needs from the symbol. Filled by CRiskAdapter
+// (platform reads) or by a test. valid=false means "unknown" -> refusal.
+struct SymbolSpec
+{
+   double point;          // SYMBOL_POINT
+   double tick_size;      // SYMBOL_TRADE_TICK_SIZE
+   double tick_value;     // SYMBOL_TRADE_TICK_VALUE (account currency, 1 lot)
+   double contract_size;  // SYMBOL_TRADE_CONTRACT_SIZE (diagnostic here)
+   double volume_min;     // SYMBOL_VOLUME_MIN
+   double volume_max;     // SYMBOL_VOLUME_MAX
+   double volume_step;    // SYMBOL_VOLUME_STEP
+   int    digits;         // SYMBOL_DIGITS
+   int    stops_level;    // SYMBOL_TRADE_STOPS_LEVEL (points)
+   int    freeze_level;   // SYMBOL_TRADE_FREEZE_LEVEL (points, diagnostic)
+   double spread_points;  // SYMBOL_SPREAD (points, diagnostic only)
+   bool   valid;
+
+   void Reset()
+   {
+      point = 0.0; tick_size = 0.0; tick_value = 0.0; contract_size = 0.0;
+      volume_min = 0.0; volume_max = 0.0; volume_step = 0.0;
+      digits = 0; stops_level = 0; freeze_level = 0;
+      spread_points = 0.0; valid = false;
+   }
+
+   // Structural usability of the specification, nothing else.
+   bool Ok() const
+   {
+      return valid && point > 0.0 && tick_size > 0.0 && tick_value > 0.0
+             && volume_min > 0.0 && volume_max >= volume_min && volume_step > 0.0;
+   }
+};
+
+// A snapshot, not a live account: the manager never asks the terminal.
+struct AccountSnapshot
+{
+   double   equity;
+   double   balance;
+   double   margin_free;
+   double   margin_required;   // 0 = unknown (only used when max_margin_pct > 0)
+   int      open_positions;
+   double   open_risk_money;   // -1 = unknown; sum of the open stops' risk
+   int      open_risk_unknown; // positions whose risk could not be computed
+   datetime server_time;       // informational, never used in a decision
+
+   void Reset()
+   {
+      equity = 0.0; balance = 0.0; margin_free = 0.0; margin_required = 0.0;
+      open_positions = 0;
+      open_risk_money = -1.0;
+      open_risk_unknown = 0;
+      server_time = 0;
+   }
+};
+
+// What the integration layer copies out of DecisionResult. Risk does not
+// include DecisionEngine.mqh: the dependency direction is Decision -> Risk.
+struct RiskRequest
+{
+   bool              has_candidate;
+   ENUM_GBE_DECISION direction;    // GBE_BUY / GBE_SELL only
+   ENUM_TIMEFRAMES   tf;
+   int               kind;         // GBE_LEVEL_RESISTANCE / GBE_LEVEL_SUPPORT
+   double            price;
+   datetime          bar_time;
+   ulong             story_first_id;
+   ulong             story_last_id;
+   int               evidence_count;
+   ulong             evidence[GBE_RISK_MAX_EVIDENCE];
+
+   void Reset()
+   {
+      has_candidate = false;
+      direction = GBE_WATCH;
+      tf = PERIOD_CURRENT;
+      kind = 0;
+      price = 0.0;
+      bar_time = 0;
+      story_first_id = 0;
+      story_last_id = 0;
+      evidence_count = 0;
+      ArrayInitialize(evidence, 0);
+   }
+};
+
+// Every financial field is the owner's. Zero means "not set" and is refused,
+// never replaced by a "sensible" default.
+struct RiskParams
+{
+   bool   enabled;
+   double volume_lots;      // > 0 required
+   int    sl_points;        // > 0 required (a stop is mandatory)
+   int    tp_points;        // 0 = no target (allowed, never used in the maths)
+   double max_risk_money;   // > 0 required, account currency, per trade
+   double max_open_risk_money; // 0 = gate off; else cumulative budget
+   int    max_positions;    // > 0 required
+   double max_margin_pct;   // 0 = margin check off; (0,1] otherwise
+   int    dup_window_bars;  // 0 = duplicate filter off
+   int    cooldown_bars;    // 0 = no cooldown
+
+   void Reset()
+   {
+      enabled = false;
+      volume_lots = 0.0;
+      sl_points = 0;
+      tp_points = 0;
+      max_risk_money = 0.0;
+      max_open_risk_money = 0.0;
+      max_positions = 0;
+      max_margin_pct = 0.0;
+      dup_window_bars = 0;
+      cooldown_bars = 0;
+   }
+
+   // Refuses impossible values only. "Zero" is a valid state (it means
+   // not configured) and yields an explicit refusal reason, not an Init error.
+   bool Valid() const
+   {
+      if(!(volume_lots >= 0.0))    return false;
+      if(!(sl_points >= 0))        return false;
+      if(!(tp_points >= 0))        return false;
+      if(!(max_risk_money >= 0.0)) return false;
+      if(!(max_open_risk_money >= 0.0)) return false;
+      if(!(max_positions >= 0))    return false;
+      if(!(max_margin_pct >= 0.0) || max_margin_pct > 1.0) return false;
+      if(!(dup_window_bars >= 0))  return false;
+      if(!(cooldown_bars >= 0))    return false;
+      return true;
+   }
+};
+
+// The only output of this layer. No order type, no magic, no broker field:
+// turning this into an order is Stage E's job and it must refuse, not guess.
+struct RiskResult
+{
+   bool              approved;
+   int               reason;        // ENUM_GBE_RISK_REASON
+   ENUM_GBE_DECISION direction;
+   ENUM_TIMEFRAMES   tf;
+   int               kind;
+   double            price;
+   double            volume;
+   double            sl_price;
+   double            tp_price;
+   double            risk_money;
+   double            risk_pct;
+   double            margin_required;
+   datetime          bar_time;
+   ulong             story_first_id;
+   ulong             story_last_id;
+   int               evidence_count;
+   ulong             evidence[GBE_RISK_MAX_EVIDENCE];
+
+   void Reset()
+   {
+      approved = false;
+      reason = GBE_RISK_R_OK;
+      direction = GBE_WATCH;
+      tf = PERIOD_CURRENT;
+      kind = 0;
+      price = 0.0;
+      volume = 0.0;
+      sl_price = 0.0;
+      tp_price = 0.0;
+      risk_money = 0.0;
+      risk_pct = 0.0;
+      margin_required = 0.0;
+      bar_time = 0;
+      story_first_id = 0;
+      story_last_id = 0;
+      evidence_count = 0;
+      ArrayInitialize(evidence, 0);
+   }
+};
+
+#endif
