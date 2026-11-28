@@ -54,6 +54,8 @@
 | 11 | داخل `cooldown_bars` من آخر قبول | `COOLDOWN` |
 | 12 | نفس المستوى (`tf,kind,price`) قُبل قبل أقل من `dup_window_bars` | `DUPLICATE_LEVEL` |
 | 13 | `risk_money > max_risk_money` | `RISK_OVER_BUDGET` |
+| 13b | ميزانية تراكمية مفعّلة والانكشاف مجهول | `EXPOSURE_UNKNOWN` |
+| 13c | `open_risk + risk > max_open_risk_money` | `EXPOSURE_OVER` |
 | 14 | `open_positions >= max_positions` | `MAX_POSITIONS` |
 | 15 | `max_margin_pct>0` والهامش المطلوب مجهول | `MARGIN_UNKNOWN` |
 | 16 | `margin_required > equity * max_margin_pct` | `MARGIN_OVER` |
@@ -75,6 +77,10 @@ tp_price       = tp_points>0 ? (price + tp_points*point للشراء، price - .
 volume         = (round(volume_lots / step)) * step      (بعد اجتياز فحص المضاعفة)
 ```
 
+- `NormalizeVolume(v, spec, out)` دالة ساكنة خالصة: ترفض ما هو خارج الشبكة أو خارج المضاعفة،
+  ولا تقصّ أبداً. يستهلكها المدير والاختبارات معاً.
+- **الميزانية التراكمية اختيارية**: `max_open_risk_money = 0` يعني البوابة مطفأة؛ وعند تشغيلها يكون
+  الانكشاف مجهولاً ⇒ رفض (`EXPOSURE_UNKNOWN`) لا تجاوز. الانكشاف يُحسب في `RiskAdapter` من وقف كل مركز.
 - **مقارنة الميزانية مقارنة صارمة `>`**: `risk_money == max_risk_money` **يُقبل** (قاعدة L-15: لا هوامش،
   لا تقريب، ولا تُطبع القيمتان إلا عند الاختلاف).
 - فحص المضاعفة يستعمل تفاوتاً **تمثيلياً فقط** `step * 1e-9` (لأن `0.3/0.1` لا تساوي 3 في الفاصلة العائمة)،

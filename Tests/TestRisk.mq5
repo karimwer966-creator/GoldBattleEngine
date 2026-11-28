@@ -600,6 +600,69 @@ void TestRiskDeterminism()
                d2.ReasonCount(GBE_RISK_R_RISK_OVER_BUDGET));
 }
 
+// ---------------- 13. volume normalisation is a pure function ----------------
+void TestRiskNormalize()
+{
+   Print("-- Risk: volume normalisation (grid + step), refuse never clamp");
+
+   SymbolSpec s;
+   MkSpec(s);                                  // min 0.01, max 100, step 0.01
+   double out = 0.0;
+   CHECK(CRiskManager::NormalizeVolume(0.10, s, out));   CHECK_NEAR(out, 0.10, 1e-12);
+   CHECK(CRiskManager::NormalizeVolume(0.01, s, out));   CHECK_NEAR(out, 0.01, 1e-12);
+   CHECK(CRiskManager::NormalizeVolume(100.0, s, out));  CHECK_NEAR(out, 100.0, 1e-9);
+   CHECK(!CRiskManager::NormalizeVolume(0.005, s, out));
+   CHECK(!CRiskManager::NormalizeVolume(200.0, s, out));
+   CHECK(!CRiskManager::NormalizeVolume(0.015, s, out));
+   CHECK(!CRiskManager::NormalizeVolume(0.0, s, out));
+
+   SymbolSpec bad;
+   MkSpec(bad);
+   bad.tick_size = 0.0;
+   CHECK(!CRiskManager::NormalizeVolume(0.10, bad, out));
+
+   SymbolSpec s2;
+   MkSpec(s2, 0.01, 0.01, 1.0, 0.1, 100.0, 0.1);
+   CHECK(CRiskManager::NormalizeVolume(0.3, s2, out));   CHECK_NEAR(out, 0.3, 1e-12);
+   CHECK(!CRiskManager::NormalizeVolume(0.25, s2, out));
+}
+
+// ---------------- 14. optional cumulative exposure budget ----------------
+void TestRiskExposure()
+{
+   Print("-- Risk: cumulative exposure gate is optional and fails closed");
+
+   SymbolSpec s;
+   MkSpec(s);
+   RiskRequest q;
+   MkReq(q);
+   RiskParams p;
+   AccountSnapshot a;
+
+   MkParams(p);
+   p.max_open_risk_money = 100.0;               // gate on (risk of one trade here = 10)
+   MkAcct(a);                                   // open risk unknown (-1 after Reset)
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_EXPOSURE_UNKNOWN);
+
+   a.open_risk_money = 0.0;
+   a.open_risk_unknown = 0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);
+
+   a.open_risk_money = 90.0;                    // 90 + 10 = 100: exact boundary allowed
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);
+
+   a.open_risk_money = 90.01;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_EXPOSURE_OVER);
+
+   a.open_risk_money = 0.0;
+   a.open_risk_unknown = 1;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_EXPOSURE_UNKNOWN);
+
+   // Gate off by default: an unknown exposure is ignored.
+   MkParams(p);
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);
+}
+
 void OnStart()
 {
    g_tests_run = 0;
@@ -616,5 +679,7 @@ void OnStart()
    TestRiskCooldown();
    TestRiskProvenance();
    TestRiskDeterminism();
+   TestRiskNormalize();
+   TestRiskExposure();
    GBE_Summary();
 }

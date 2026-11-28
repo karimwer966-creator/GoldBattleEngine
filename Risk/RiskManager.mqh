@@ -82,6 +82,7 @@ private:
       MixU((ulong)(uint)m_p.sl_points);
       MixU((ulong)(uint)m_p.tp_points);
       MixU((ulong)(long)MathRound(m_p.max_risk_money * 100.0));
+      MixU((ulong)(long)MathRound(m_p.max_open_risk_money * 100.0));
       MixU((ulong)(uint)m_p.max_positions);
       MixU((ulong)(long)MathRound(m_p.max_margin_pct * 1000000.0));
       MixU((ulong)(uint)m_p.dup_window_bars);
@@ -111,17 +112,6 @@ private:
       for(int i = 0; i < n; i++) m_result.evidence[i] = req.evidence[i];
    }
 
-   // Volume must be a whole number of steps. The tolerance below only absorbs
-   // floating-point representation (0.3 / 0.1 is not 3 exactly); it is not a
-   // trading threshold and it is used nowhere else.
-   bool StepAligned(const double v, const double step, double &snapped) const
-   {
-      if(!(step > 0.0)) return false;
-      const long steps = (long)MathRound(v / step);
-      if(steps < 1) return false;
-      snapped = (double)steps * step;
-      return (MathAbs(v - snapped) <= step * 1e-9);
-   }
 
    // Nominal loss if the stop is hit. Pure arithmetic on owner inputs.
    double MoneyRisk(const double volume, const int sl_points, const SymbolSpec &spec) const
@@ -171,6 +161,21 @@ private:
 
 public:
    CRiskManager() { m_p.Reset(); Reset(); }
+
+   // Volume normalisation: the requested size must sit inside the broker grid
+   // and on its step. It is REFUSED, never clamped. The tolerance only absorbs
+   // floating-point representation (0.3 / 0.1 is not 3 exactly); it is not a
+   // trading threshold and it is used nowhere else.
+   static bool NormalizeVolume(const double v, const SymbolSpec &spec, double &out)
+   {
+      out = 0.0;
+      if(!spec.Ok()) return false;
+      if(!(v >= spec.volume_min) || v > spec.volume_max) return false;
+      const long steps = (long)MathRound(v / spec.volume_step);
+      if(steps < 1) return false;
+      out = (double)steps * spec.volume_step;
+      return (MathAbs(v - out) <= spec.volume_step * 1e-9);
+   }
 
    bool Init(const RiskParams &p)
    {
@@ -231,7 +236,7 @@ public:
       if(m_p.volume_lots < spec.volume_min)  { EndBar(GBE_RISK_R_VOLUME_BELOW_MIN); return; }
       if(m_p.volume_lots > spec.volume_max)  { EndBar(GBE_RISK_R_VOLUME_ABOVE_MAX); return; }
       double vol = 0.0;
-      if(!StepAligned(m_p.volume_lots, spec.volume_step, vol))
+      if(!NormalizeVolume(m_p.volume_lots, spec, vol))
                                              { EndBar(GBE_RISK_R_VOLUME_NOT_STEP); return; }
       // 10: broker distance rules
       if((long)m_p.sl_points < (long)spec.stops_level)
@@ -245,6 +250,14 @@ public:
       // 13: the owner's money budget, exact comparison (equal is accepted)
       const double risk = MoneyRisk(vol, m_p.sl_points, spec);
       if(risk > m_p.max_risk_money)          { EndBar(GBE_RISK_R_RISK_OVER_BUDGET); return; }
+      // 13b: optional cumulative budget (off by default, refuses when unknown)
+      if(m_p.max_open_risk_money > 0.0)
+      {
+         if(acct.open_risk_unknown > 0 || !(acct.open_risk_money >= 0.0))
+                                             { EndBar(GBE_RISK_R_EXPOSURE_UNKNOWN); return; }
+         if((acct.open_risk_money + risk) > m_p.max_open_risk_money)
+                                             { EndBar(GBE_RISK_R_EXPOSURE_OVER); return; }
+      }
       // 14: position cap
       if(acct.open_positions >= m_p.max_positions)
                                              { EndBar(GBE_RISK_R_MAX_POSITIONS); return; }

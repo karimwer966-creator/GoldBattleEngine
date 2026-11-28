@@ -44,7 +44,9 @@ public:
    }
 
    // Account snapshot. margin_required is left at 0 (unknown) until the
-   // caller asks for it explicitly.
+   // caller asks for it explicitly. The open risk is computed from each
+   // position's own stop; a position without a usable stop is counted as
+   // unknown, which makes the optional exposure gate refuse.
    bool LoadAccount(AccountSnapshot &acct) const
    {
       acct.Reset();
@@ -54,6 +56,35 @@ public:
       acct.open_positions = PositionsTotal();
       acct.server_time   = TimeCurrent();
       return (acct.equity > 0.0);
+   }
+
+   bool LoadAccountWithRisk(AccountSnapshot &acct, const string symbol, const SymbolSpec &spec) const
+   {
+      if(!LoadAccount(acct)) return false;
+      if(!spec.Ok())         return false;
+
+      double total = 0.0;
+      int    unknown = 0;
+      const int n = PositionsTotal();
+      for(int i = 0; i < n; i++)
+      {
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0) { unknown++; continue; }
+         if(!PositionSelectByTicket(ticket)) { unknown++; continue; }
+         if(PositionGetString(POSITION_SYMBOL) != symbol) continue;
+
+         const double vol  = PositionGetDouble(POSITION_VOLUME);
+         const double open = PositionGetDouble(POSITION_PRICE_OPEN);
+         const double sl   = PositionGetDouble(POSITION_SL);
+         if(!(sl > 0.0) || !(vol > 0.0)) { unknown++; continue; }
+
+         const double dist_pts = MathAbs(open - sl) / spec.point;
+         const double ticks    = (dist_pts * spec.point) / spec.tick_size;
+         total += ticks * spec.tick_value * vol;
+      }
+      acct.open_risk_money   = total;
+      acct.open_risk_unknown = unknown;
+      return true;
    }
 
    // Optional margin calculation (only used when InpRiskMaxMarginPct > 0).
