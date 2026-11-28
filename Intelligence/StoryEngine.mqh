@@ -77,6 +77,8 @@ struct StoryBattle
    double          price;       // frozen at the first event
    datetime        first_time;
    datetime        last_time;
+   ulong           first_id;    // id of the opening event (evidence for later layers)
+   ulong           last_id;     // id of the most recent event of this story
    int             events;
    int             attacks;
    int             defenses;
@@ -89,6 +91,7 @@ struct StoryBattle
    {
       tf = PERIOD_CURRENT; kind = 0; price = 0.0;
       first_time = 0; last_time = 0;
+      first_id = 0; last_id = 0;
       events = 0; attacks = 0; defenses = 0; breaks = 0; rejections = 0;
       broken = false; active = false;
    }
@@ -100,12 +103,15 @@ struct StoryEnd
    int             kind;
    double          price;
    datetime        time;
+   ulong           first_id;
+   ulong           last_id;
    bool            broken;
    bool            evicted;
 
    void Reset()
    {
       tf = PERIOD_CURRENT; kind = 0; price = 0.0; time = 0;
+      first_id = 0; last_id = 0;
       broken = false; evicted = false;
    }
 };
@@ -234,6 +240,8 @@ private:
          m_ring[idx].kind = b.kind;
          m_ring[idx].price = b.price;
          m_ring[idx].time = t;
+         m_ring[idx].first_id = b.first_id;
+         m_ring[idx].last_id = b.last_id;
          m_ring[idx].broken = b.broken;
          m_ring[idx].evicted = evicted;
          m_ring_count++;
@@ -244,6 +252,8 @@ private:
          m_ring[m_ring_head].kind = b.kind;
          m_ring[m_ring_head].price = b.price;
          m_ring[m_ring_head].time = t;
+         m_ring[m_ring_head].first_id = b.first_id;
+         m_ring[m_ring_head].last_id = b.last_id;
          m_ring[m_ring_head].broken = b.broken;
          m_ring[m_ring_head].evicted = evicted;
          m_ring_head = (m_ring_head + 1) % GBE_STORY_ENDED_RING;
@@ -365,6 +375,8 @@ public:
          m_a[slot].price = e.price;      // frozen here, never updated
          m_a[slot].first_time = e.time;
          m_a[slot].last_time = e.time;
+         m_a[slot].first_id = e.id;
+         m_a[slot].last_id = e.id;
          m_a[slot].active = true;
          m_active++;
          m_opened++;
@@ -372,6 +384,7 @@ public:
 
       m_a[slot].events++;
       m_a[slot].last_time = e.time;
+      m_a[slot].last_id = e.id;
       switch(e.type)
       {
          case GBE_EVT_ATTACK:
