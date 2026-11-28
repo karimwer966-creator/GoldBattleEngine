@@ -88,6 +88,7 @@ void TestStoryParamsAndOpen()
    CHECK(b.last_time == TS0 + 300);
    CHECK(b.events == 1 && b.attacks == 1 && b.defenses == 0);
    CHECK(b.breaks == 0 && b.rejections == 0);
+   CHECK(b.first_id > 0 && b.first_id == b.last_id);     // one event: both point at it
    CHECK(!b.broken && b.active);
 
    // same key: increments, no new story
@@ -102,6 +103,7 @@ void TestStoryParamsAndOpen()
    CHECK(b.events == 3 && b.attacks == 2 && b.defenses == 1);
    CHECK(b.first_time == TS0 + 300);                    // frozen
    CHECK(b.last_time == TS0 + 900);
+   CHECK(b.first_id > 0 && b.last_id > b.first_id);      // ids advance with the story
 
    // different timeframe, same price and kind: its own story
    e = AtkRes(TS0 + 1200, PERIOD_M15);
@@ -176,6 +178,7 @@ void TestStoryBreakRejection()
    CHECK(end.tf == PERIOD_H1 && end.kind == GBE_LEVEL_RESISTANCE);
    CHECK_NEAR(end.price, 100.0, 1e-12);
    CHECK(end.time == TS0 + 1500);
+   CHECK(end.first_id > 0 && end.last_id >= end.first_id);   // archive keeps the evidence ids
    CHECK(end.broken && !end.evicted);
 }
 
