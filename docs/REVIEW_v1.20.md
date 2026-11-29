@@ -94,3 +94,32 @@
 ⇒ **F7 الإلزامي (7 برامج):** TestRisk، TestExec، TestRecon، TestIntegration، TestPerf، **TestStory** (لأن
 `TestDecision` يعتمد StoryEngine وقد تغيّر لاحقاً في المرحلة B؛ يُعاد للاحتياط)، TestDecision، ثم
 `GoldBattleEngine.mq5`.
+
+## 6. مخرجات الترجمة الفعلية (تشغيل المالك، 2026-11-28)
+
+16 ملفاً · **13 نجحت بـ 0 errors / 0 warnings** · 3 فشلت بـ 10 أخطاء.
+
+| البرنامج | النتيجة |
+|---|---|
+| `GoldBattleEngine.mq5` | **0 errors, 0 warnings** (2148 ms) |
+| TestRecon · TestPerf · TestDecision · TestStory · TestControl | 0 / 0 |
+| TestLevels · TestPhase2 · TestPhase3 · TestRejection · TestStructures · TestFingerprint · TestPerformance | 0 / 0 |
+| **TestExec.mq5** | 1 error — `constant expected` عند `18:38` |
+| **TestRisk.mq5** | 1 error — `constant expected` عند `49:70` |
+| **TestIntegration.mq5** | 8 errors عند `248` — `GBE_Hex64` غير معرّف |
+
+### السبب والإصلاح (منفَّذ، بانتظار إعادة F7)
+
+| الملف | السبب الحقيقي | الإصلاح |
+|---|---|---|
+| `TestExec.mq5:18` | معامل افتراضي `const datetime t = TE0`؛ **MQL5 لا يقبل متغيّراً عامّاً `const` كقيمة افتراضية** | صار `t = 0` كقيمة حراسة، وداخل الدالة `bar_time = (t == 0) ? TE0 : t` |
+| `TestRisk.mq5:49` | نفس القاعدة مع `TR0` | نفس النمط |
+| `TestIntegration.mq5` | `GBE_Hex64` معرّفة في `DataStructures/EventStore.mqh` (لم يكن مُضمَّناً) | أُضيف الترويسة |
+
+### ما تأكّد فعلياً بهذه الترجمة
+
+- الترجمة الناجحة لـ EA تُغلق **كل** بنود «مخاطر الترجمة» الخمسة في `AUDIT_v1.19.md §3`:
+  `EnumToString(dr.tf)` · التصريح المزدوج `const int a, b` · إرجاع البنى بالقيمة في اختبارات القرار ·
+  `StoryBattle best; best = c;` · تحذيرات «غير مستعمل».
+- `TestRecon` (10 مجموعات) و`TestPerf` تُرجمتا بصفر تحذير ⇒ الواجهات الجديدة متسقة.
+- **لم يُشغَّل أي برنامج بعد**: الترجمة ليست اختباراً. كل الأرقام لا تزال UNVERIFIED.

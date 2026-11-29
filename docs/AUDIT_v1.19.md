@@ -40,6 +40,10 @@
 
 ## 3. ما لا يمكن حسمه إلا بالترجمة (F7 عندك)
 
+> **مُغلق بالترجمة الفعلية (2026-11-28):** البنود الخمسة أدناه لم تعد مخاطر. `GoldBattleEngine.mq5`
+> و`Tests/TestDecision.mq5` و`Tests/TestStory.mq5` تُرجمت **0 errors, 0 warnings** في تشغيل المالك
+> (16 ملفاً، 3 فشل فقط في اختبارات أخرى، أُصلحت). التفاصيل في `docs/REVIEW_v1.20.md §6`.
+
 نقاط في الكود الجديد أعتبرها **محتملة** لكن لا أستطيع تأكيدها بلا MetaEditor:
 
 1. `const int ia = TfIndex(a.tf), ib = TfIndex(b.tf);` — تصريح مزدوج بـ `const` (سطر 224 في `DecisionEngine.mqh`).

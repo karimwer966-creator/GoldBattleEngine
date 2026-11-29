@@ -46,7 +46,7 @@ void MkAcct(AccountSnapshot &a, const double equity = 10000.0, const int pos = 0
 
 void MkReq(RiskRequest &q, const bool cand = true, const ENUM_GBE_DECISION dir = GBE_BUY,
            const double price = 2000.0, const ENUM_TIMEFRAMES tf = PERIOD_H1,
-           const int kind = GBE_LEVEL_RESISTANCE, const datetime t = TR0)
+           const int kind = GBE_LEVEL_RESISTANCE, const datetime t = 0)   // 0 = TR0
 {
    q.Reset();
    q.has_candidate = cand;
@@ -54,7 +54,7 @@ void MkReq(RiskRequest &q, const bool cand = true, const ENUM_GBE_DECISION dir =
    q.tf = tf;
    q.kind = kind;
    q.price = price;
-   q.bar_time = t;
+   q.bar_time = (t == 0) ? TR0 : t;
    q.story_first_id = 101;
    q.story_last_id = 109;
    q.evidence_count = 2;
