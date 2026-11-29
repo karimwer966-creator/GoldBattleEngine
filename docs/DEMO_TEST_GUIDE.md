@@ -111,8 +111,13 @@ GoldBattleEngine v1.20 (phase 6) ...                      ← البانر
    الحقيقية (سيُطبع `skipped (real gateway selected...)`).
 5. **نوع الحساب يُقرأ قبل كل إرسال**: REAL أو CONTEST أو نوع مجهول ⇒ رفض `NOT_DEMO`، والنص يقول السبب.
 6. **كل تعبئة مصنّفة في اللوج**: `filled=… (mock=… demo=…)`. في أي تشغيل بلا حساب تجريبي يجب أن يكون `demo=0`.
-7. **التيستر لا يرسل إلى خادم تجريبي**: Strategy Tester يعمل ببيانات تاريخية ولا يتصل بحسابك.
-   اختبار الحساب التجريبي = شارت حي + حساب Demo. وفي التيستر تبقى البوابة `dryrun` (رسائل فقط).
+7. **التيستر لا يرسل إلى خادم تجريبي**: Strategy Tester يعمل ببيانات تاريخية ولا يتصل بحسابك،
+   فما يحدث داخله لا يصل إلى وسيطك. **لكنه ليس بوابة جافة تلقائياً**: اختيار البوابة يتبع المدخلات
+   وحدها (`g_exec_real = AUTO && InpExecReleaseLock && InpExecAllowRealSend`). فإن شغّلت التيستر
+   بملف `GoldBattleEngine_demo_test.set` كما هو (AUTO + القفل + الإذن) فسيُستدعى `OrderSend` **داخل
+   التيستر** (أوامر التيستر الوهمية) وتصل إشعارات `OnTradeTransaction` من محرّك التيستر — وهذا نافع
+   لاختبار مسار الوسيط كاملاً بلا حساب. وإن أردت بوابة جافة صراحةً: أطفئ `InpExecReleaseLock`.
+   السطر `[EXEC] reconcile | fills=mock(in-memory)` أو `fills=demo-broker` يقول أي بوابة تعمل فعلاً.
 8. **معرّف magic** `20261128` في الملف هو قيمة اختبار؛ غيّرها إن كان لديك إكسبيرت آخر.
 9. **قيم الحجم/الوقف/الهدف في الملف هي قيم اختبار سباكة**، لا استراتيجية ولا حدود مخاطرة معتمدة؛
    استبدلها بقراراتك قبل أي تشغيل تريد قياس نتائجه.
@@ -166,3 +171,86 @@ GoldBattleEngine v1.20 (phase 6) ...                      ← البانر
   إلا على Demo بعد قراءة `[SAFETY]`.
 - لا تحذف سطر لوج موجوداً ولا تغيّر نصّه (تُضاف سطور جديدة بعده فقط).
 - لا تُرقّي `.ex5` ولا ترفعه مع الفرع.
+
+## 11. جدول المدخلات — «شراء عند التأكيد على DEMO» (v1.20.4)
+
+الغرض: أمر **BUY فقط** عند تأكيد صاعد، على حساب تجريبي، بلا أي SELL.
+«أنت تحدده» تعني: **لا قيمة مالية مقترحة من هذا المستودع**؛ الرفض عند غيابها هو `NOT_CONFIGURED`.
+
+### 11.1 التحليل والتأكيد (الافتراضات كافية — لا تغيّرها بلا سبب)
+
+| المدخل | القيمة | لماذا |
+|---|---|---|
+| `InpM5Bars` / `InpHtfBars` / `InpAtrPeriod` | `10000` / `1000` / `14` | عمق التاريخ وATR |
+| `InpWinD1..InpWinM15` | `5 / 10 / 24 / 48` | نوافذ المستويات (أعلى/أدنى) |
+| `InpWinM5` | `0` | نافذة M5 معطّلة افتراضياً (لهذا يظهر 4 أطر في `[LEVEL]`) |
+| **`InpBreakCloses`** | **`2`** (أو أكثر) | **هذا هو «تأكيد الكسر»: عدد الإغلاقات المتتالية** |
+| `InpAttackK` / `InpTailRatio` | `0.5` / `0.5` | تعريف الاقتراب والدفاع (قيم مبدئية غير معايَرة) |
+| `InpExpireBars` / `InpMaxBattles` | `24` / `64` | عمر المعركة وسعتها |
+| `InpDetect` / `InpControl` / `InpStory` | `true` | الطبقات الثلاث مطلوبة |
+| `InpLogEvents` | `true` | يفعّل سجل الأحداث وفحوص الإعادة |
+| `InpTestSignal` | **`OFF`** | إشارة سباكة صناعية؛ لا تُستخدم في اختبار التأكيد |
+
+### 11.2 القرار (هنا يُفرض BUY فقط)
+
+| المدخل | القيمة | ملاحظة |
+|---|---|---|
+| `InpDecEnabled` | `true` | |
+| `InpDecBrokenPolicy` | `1` = **BUY** | كسر مستوى ⇒ شراء |
+| `InpDecUnbrokenPolicy` | `1` = **BUY** | صمود مستوى ⇒ شراء |
+| **`InpDecRequireCoherence`** | **`true`** | يمنع أن يصير «دعم مكسور» شراءً |
+| **`InpDecAllowedDirection`** | **`BUY_ONLY`** | أي مرشّح SELL يُرفض بـ`DIRECTION_BLOCKED` قبل المخاطرة |
+| `InpDecRequireControl` | `AGREE` (اختياري) | يشترط `Control=BUYERS` وإلا `CONTROL_CONFLICT` |
+| `InpDecMinStoryEvents` | `1` (أو `2` لتأكيد أقوى) | أقل عدد أحداث في القصة |
+| `InpDecMaxCandidates` | `1` | مرشّح واحد لكل شمعة على الأكثر |
+| `InpDecCooldownBars` | `0` | بلا تهدئة مصطنعة |
+| `InpDecLogEveryBar` | `true` | لرؤية سبب الانتظار كل شمعة |
+
+### 11.3 المخاطرة (كل الأرقام **أنت تحددها**)
+
+| المدخل | القيمة | ملاحظة |
+|---|---|---|
+| `InpRiskEnabled` | `true` | |
+| `InpRiskVolumeLots` | **أنت** (> 0) | صفر ⇒ `NOT_CONFIGURED` |
+| `InpRiskSlPoints` | **أنت** (> 0) | صفر ⇒ `NO_STOP` (الوقف إلزامي) |
+| `InpRiskTpPoints` | `0` أو **أنت** | `0` = بلا هدف |
+| `InpRiskMaxRiskMoney` | **أنت** (> 0) | صفر ⇒ `NOT_CONFIGURED` |
+| `InpRiskMaxOpenRisk` | `0` | `0` = البوابة التراكمية مطفأة |
+| `InpRiskMaxPositions` | **أنت** (> 0) | صفر ⇒ `NOT_CONFIGURED` |
+| `InpRiskMaxMarginPct` | `0` أو **أنت** (0,1] | `0` = فحص الهامش مطفأ |
+| `InpRiskDupBars` / `InpRiskCooldownBars` | `0` / `0` | بلا منع تكرار مصطنع |
+| `InpRiskLogEveryBar` | `true` | |
+| **`InpRiskLiveSnapshot`** | **`true`** | يقرأ المراكز والهامش من المنصّة كل شمعة (حيّ فقط) |
+
+### 11.4 التنفيذ (إرسال ديمو حقيقي)
+
+| المدخل | القيمة | ملاحظة |
+|---|---|---|
+| `InpExecEnabled` | `true` | يتطلب `InpRiskEnabled=true` |
+| `InpExecMode` | `2` = `AUTO` | مع `SIGNALS_ONLY` لا يُرسل شيء أبداً |
+| `InpExecReleaseLock` | `true` | **قفل حقيقي**: بدونه بوابة جافة (تعبئة وهمية) |
+| `InpExecAllowRealSend` | `true` | الشرط الثالث |
+| `InpExecDemoOnly` | **`true`** | حساب REAL مرفوض بـ`NOT_DEMO` — لا مُدخل يتجاوزه |
+| `InpExecMaxOpen` | **أنت** (> 0) | صفر ⇒ `NOT_CONFIGURED` |
+| `InpExecTimeoutBars` | **أنت** (> 0) | صفر ⇒ `NOT_CONFIGURED` |
+| `InpExecDedupBars` | `0` | |
+| **`InpExecMagic`** | **رقمك (غير صفر)** | صفر يعني أن `OpenCount()` لا يجمع مراكزك |
+| `InpExecDeviationPts` / `InpExecFilling` | `30` / `0` | حسب وسيطك |
+| `InpExecPersistState` | `true` | يحفظ أرضية إعادة التشغيل |
+| `InpExecKillSwitch` | `false` | أوقفه عند أول سلوك غريب |
+| `InpExecLogEveryBar` | `true` | |
+
+> **للحصول على تعبئة وهمية (بلا وسيط)** بنفس المسار: اجعل `InpExecReleaseLock=false`. عندها
+> يظهر `[EXEC] reconcile | fills=mock(in-memory)`، ولا يُرسل شيء.
+
+## 12. ما يظهر في تبويب Experts — حسب المرحلة
+
+| المرحلة | السطر (حرفياً) |
+|---|---|
+| التهيئة | `[SAFETY] account mode=DEMO … REAL account: BLOCKED` ثم `[DECISION] constraints \| allowed_dir=BUY_ONLY \| coherence=ON …` ثم `[REGISTRY] capacity=128 slots …` |
+| انتظار التأكيد | مع `InpDecLogEveryBar=true`: `[DECISION] bar=… dir=WATCH reason=NO_STORY` أو `STORY_TOO_YOUNG` أو `INCOHERENT` أو `DIRECTION_BLOCKED` أو `CONTROL_CONFLICT` أو `POLICY_BROKEN/UNBROKEN` (حسب الحالة) |
+| ظهور تأكيد الشراء | `[DECISION] setup \| bar=… kind=RES state=BROKEN structural=BULLISH policy=BUY control=BUYERS events=3 (breaks=1 …) evidence=2 reason=POLICY_BROKEN -> BUY` |
+| موافقة المخاطرة | `[RISK] bar=… approved=YES reason=OK dir=BUY volume=… sl:… risk=…` |
+| إرسال الأمر وتعبئته | `[EXEC] …` (السطر القائم) ثم `[DEAL] order=… \| deal=… \| price=… \| volume=… \| result=APPLIED \| broker deal is the fill fact` |
+| تغيّر لقطة الحساب | `[RISK] account snapshot refreshed (live) \| equity=… positions=1 …` |
+| الرفض (أي مرحلة) | السبب بالاسم: `DIRECTION_BLOCKED` / `INCOHERENT` / `RISK_REJECTED`-family / `REGISTRY_FULL` / `UNKNOWN_EXECUTION_STATE` |

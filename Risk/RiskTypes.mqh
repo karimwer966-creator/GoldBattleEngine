@@ -16,7 +16,10 @@
 #include "../Intelligence/BattleCommon.mqh"   // GBE_LEVEL_RESISTANCE / GBE_LEVEL_SUPPORT, GBE_NTF
 
 // Raised whenever Risk changes its RESULTS (not its logs).
-#define GBE_RISK_LOGIC_VERSION   1
+// 1 = first version.
+// 2 = v1.20.4: the account snapshot is refreshed live before every evaluation
+//     (InpRiskLiveSnapshot), so the positions gate sees real positions.
+#define GBE_RISK_LOGIC_VERSION   2
 #define GBE_RISK_MAX_EVIDENCE    8      // capacity, not a tunable
 #define GBE_RISK_MAX_REASONS    19      // number of ENUM_GBE_RISK_REASON values
 #define GBE_RISK_REG_CAP        16      // duplicate-level registry capacity (fixed)

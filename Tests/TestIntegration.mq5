@@ -301,6 +301,171 @@ void TestChainLiveGateway()
    CHECK(o.fills == 0);                 // execution refused, by design
 }
 
+// ---------------- 5. v2: confirmed BUY-only chain, shape by shape ----------------
+// One shape = one fresh story engine, so the decision never sees a second story.
+// Every fill below comes from CDryRunGateway: a MOCK fill, never a broker fill.
+// The side of each event is explicit because the story kind is derived from
+// (type, side): ATTACK/BREAK with BUY = resistance, with SELL = support;
+// DEFENSE/REJECTION with BUY = support, with SELL = resistance.
+void IntegrationShape(const ENUM_GBE_EVENT_TYPE first,  const ENUM_GBE_SIDE side1,
+                      const ENUM_GBE_EVENT_TYPE second, const ENUM_GBE_SIDE side2,
+                      CRiskManager &risk, CDecisionEngine &dec, CTradeExecutor &exec,
+                      CDryRunGateway &dry, const SymbolSpec &spec, AccountSnapshot &acct,
+                      const datetime bar, const double price)
+{
+   StoryParams sp;
+   sp.Reset();
+   sp.capacity = 8;
+   CStoryEngine story;
+   CHECK(story.Init(sp));
+
+   MarketEvent e;
+   e.Reset();
+   e.id = 1;
+   e.time = bar - 300;
+   e.tf = PERIOD_H1;
+   e.price = price;
+   e.type = first;
+   e.side = side1;
+   e.strength = 1.0;
+   e.source = GBE_SRC_TEST;
+   CHECK(story.OnEvent(e));
+
+   e.id = 2;
+   e.time = bar;
+   e.type = second;
+   e.side = side2;
+   CHECK(story.OnEvent(e));
+
+   ControlResult c;
+   c.Reset();
+   c.control = GBE_CONTROL_BUYERS;
+   c.score = 0.5;
+
+   dec.OnBar(bar, story, c);
+   DecisionResult dr = dec.Result();
+
+   RiskRequest rq;
+   rq.Reset();
+   rq.has_candidate = dr.has_setup;
+   rq.direction = dr.decision;
+   rq.tf = dr.tf;
+   rq.kind = dr.kind;
+   rq.price = dr.price;
+   rq.bar_time = dr.bar_time;
+   rq.evidence_count = dr.evidence_count;
+   for(int k = 0; k < dr.evidence_count; k++) rq.evidence[k] = dr.evidence[k];
+
+   risk.Evaluate(rq, spec, acct);
+   RiskResult rr = risk.Result();
+   exec.OnBar(rr, dry, 99);
+}
+
+void TestIntegrationConfirmedBuy()
+{
+   Print("-- Chain v2: confirmed bullish shapes end in a mock fill, bearish shapes never leave");
+
+   SymbolSpec spec;
+   MkIntegrationSpec(spec);
+   AccountSnapshot acct;
+   MkIntegrationAcct(acct);
+
+   // Test fixtures only: the volume and the stop distance are chosen so the
+   // arithmetic is easy to check, not as a trading recommendation.
+   RiskParams rp;
+   rp.Reset();
+   rp.enabled = true;
+   rp.volume_lots = 0.10;
+   rp.sl_points = 100;
+   rp.tp_points = 0;
+   rp.max_risk_money = 50.0;
+   rp.max_positions = 5;
+   rp.max_margin_pct = 0.0;
+   rp.dup_window_bars = 0;
+   rp.cooldown_bars = 0;
+   CRiskManager risk;
+   CHECK(risk.Init(rp));
+
+   DecisionParams dp;
+   dp.Reset();
+   dp.enabled = true;
+   dp.broken_policy = GBE_DEC_BUY;      // break -> long
+   dp.unbroken_policy = GBE_DEC_BUY;    // hold  -> long
+   dp.require_control = false;
+   dp.min_story_events = 1;
+   dp.max_candidates = 1;
+   dp.cooldown_bars = 0;
+   dp.allowed = GBE_DEC_ALLOW_BUY_ONLY; // the owner's mode
+   dp.require_coherence = true;         // a broken floor is not a long
+   CDecisionEngine dec;
+   CHECK(dec.Init(dp));
+
+   ExecParams xp;
+   xp.Reset();
+   xp.enabled = true;
+   xp.gateway = GBE_GW_DRYRUN;
+   xp.max_open = 10;
+   xp.timeout_bars = 5;
+   xp.dedup_bars = 0;
+   CTradeExecutor exec;
+   CHECK(exec.Init(xp));
+   CDryRunGateway dry;
+
+   Transaction t;
+
+   // ---- A. confirmed resistance breakout -> BUY -> approved -> MOCK fill ----
+   IntegrationShape(GBE_EVT_ATTACK, GBE_SIDE_BUY, GBE_EVT_BREAK, GBE_SIDE_BUY, risk, dec, exec, dry, spec, acct, TI0 + 600, 2000.0);
+   const DecisionResult dA = dec.Result();
+   const RiskResult     rA = risk.Result();
+   CHECK(dA.has_setup && dA.decision == GBE_BUY);
+   CHECK(dA.kind == GBE_LEVEL_RESISTANCE && dA.story_broken && dA.structural_dir == 1);
+   CHECK(rA.approved && rA.direction == GBE_BUY);
+   CHECK(exec.Intents() == 1);
+   CHECK(exec.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_FILLED);
+   CHECK(t.intent.direction == GBE_BUY);
+   CHECK(exec.Filled() == 1 && exec.FilledMock() == 1 && exec.FilledDemo() == 0);
+
+   // ---- B. confirmed support hold (defense) -> BUY -> approved -> MOCK fill ----
+   IntegrationShape(GBE_EVT_ATTACK, GBE_SIDE_SELL, GBE_EVT_DEFENSE, GBE_SIDE_BUY, risk, dec, exec, dry, spec, acct, TI0 + 1200, 2001.0);
+   const DecisionResult dB = dec.Result();
+   const RiskResult     rB = risk.Result();
+   CHECK(dB.has_setup && dB.decision == GBE_BUY);
+   CHECK(dB.kind == GBE_LEVEL_SUPPORT && !dB.story_broken && dB.structural_dir == 1);
+   CHECK(dB.story_defenses == 1);
+   CHECK(rB.approved && rB.direction == GBE_BUY);
+   CHECK(exec.Intents() == 2);
+   CHECK(exec.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_FILLED && t.intent.direction == GBE_BUY);
+   CHECK(exec.Filled() == 2 && exec.FilledMock() == 2 && exec.FilledDemo() == 0);
+
+   // ---- C. bearish shape (support broken) under BUY_ONLY: nothing leaves ----
+   const long intents_before = exec.Intents();
+   IntegrationShape(GBE_EVT_ATTACK, GBE_SIDE_SELL, GBE_EVT_BREAK, GBE_SIDE_SELL, risk, dec, exec, dry, spec, acct, TI0 + 1800, 2002.0);
+   const DecisionResult dC = dec.Result();
+   const RiskResult     rC = risk.Result();
+   CHECK(!dC.has_setup && dC.decision == GBE_WATCH);
+   CHECK(dC.reason == GBE_DEC_R_INCOHERENT);
+   CHECK(dC.kind == GBE_LEVEL_SUPPORT && dC.structural_dir == -1);
+   CHECK(!rC.approved);                       // no candidate -> risk never approves a SELL
+   CHECK(exec.Intents() == intents_before);   // the gateway was never called
+   CHECK(exec.Filled() == 2);
+   CHECK(exec.FilledMock() == 2 && exec.FilledDemo() == 0);
+
+   // ---- D. bearish shape under BUY_ONLY that IS coherent (resistance held) ----
+   IntegrationShape(GBE_EVT_ATTACK, GBE_SIDE_BUY, GBE_EVT_DEFENSE, GBE_SIDE_SELL, risk, dec, exec, dry, spec, acct, TI0 + 2400, 2003.0);
+   const DecisionResult dD = dec.Result();
+   CHECK(!dD.has_setup && dD.reason == GBE_DEC_R_INCOHERENT);
+   CHECK(exec.Intents() == intents_before);
+
+   // ---- E. the counters agree with the story: two buys, zero sells ----
+   CHECK(dec.Buys() == 2 && dec.Sells() == 0);
+   CHECK(risk.Approved() == 2);
+   CHECK(exec.Filled() == 2);
+   CHECK(exec.ReasonCount(GBE_EXEC_R_OK) == 2);
+   CHECK(exec.RegistryFullRefusals() == 0);
+}
+
 void OnStart()
 {
    g_tests_run = 0;
@@ -309,5 +474,6 @@ void OnStart()
    TestChainDeterminism();
    TestChainRiskClosed();
    TestChainLiveGateway();
+   TestIntegrationConfirmedBuy();
    GBE_Summary();
 }

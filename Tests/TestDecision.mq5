@@ -42,7 +42,9 @@ bool MkStoryEng(CStoryEngine &s, const int cap = 8)
 
 bool MkDecEng(CDecisionEngine &d, const bool enabled, const ENUM_GBE_DEC_POLICY broken,
               const ENUM_GBE_DEC_POLICY unbroken, const bool require_control = false,
-              const int min_events = 1, const int max_cand = 1, const int cooldown = 0)
+              const int min_events = 1, const int max_cand = 1, const int cooldown = 0,
+              const ENUM_GBE_DEC_ALLOWED_DIR allowed = GBE_DEC_ALLOW_BOTH,
+              const bool coherence = false)
 {
    DecisionParams p;
    p.Reset();
@@ -53,7 +55,18 @@ bool MkDecEng(CDecisionEngine &d, const bool enabled, const ENUM_GBE_DEC_POLICY 
    p.min_story_events = min_events;
    p.max_candidates = max_cand;
    p.cooldown_bars = cooldown;
+   p.allowed = allowed;                 // v2 (default BOTH = v1)
+   p.require_coherence = coherence;     // v2 (default false = v1)
    return d.Init(p);
+}
+
+// Generic event builder: the story kind is derived from (type, side):
+//   ATTACK/BREAK   + side BUY  -> RESISTANCE      ATTACK/BREAK   + side SELL -> SUPPORT
+//   DEFENSE/REJECT + side BUY  -> SUPPORT         DEFENSE/REJECT + side SELL -> RESISTANCE
+MarketEvent MEv(const ENUM_GBE_EVENT_TYPE type, const ENUM_GBE_SIDE side, const datetime t,
+                const ENUM_TIMEFRAMES tf = PERIOD_H1, const double price = 100.0)
+{
+   return MkDecEvent(type, tf, side, price, t);
 }
 
 ControlResult MkCtrl(const ENUM_GBE_CONTROL c, const double score)
@@ -474,6 +487,217 @@ void TestDecisionDeterminism()
                d2.ReasonCount(GBE_DEC_R_NO_STORY));
 }
 
+// ---------------- 7. v2: structural coherence ----------------
+void TestDecisionCoherence()
+{
+   Print("-- Decision v2: a policy may not contradict the level's geometry");
+
+   // (a) resistance broken + policy BUY + coherence ON -> BUY (coherent)
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_BUY, TD0 + 300)));   // RESISTANCE
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_BUY, TD0 + 600)));   // broken
+      ControlResult c = MkCtrl(GBE_CONTROL_CONTESTED, 0.0);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BOTH, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(r.has_setup && r.decision == GBE_BUY);
+      CHECK(r.reason == GBE_DEC_R_POLICY_BROKEN);
+      CHECK(r.kind == GBE_LEVEL_RESISTANCE && r.story_broken);
+      CHECK(r.structural_dir == 1);                                    // bullish geometry
+      CHECK(d.Buys() == 1);
+   }
+   // (b) support held (attack SELL + defence BUY) + policy BUY + coherence ON -> BUY
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK,  GBE_SIDE_SELL, TD0 + 300)));  // SUPPORT
+      CHECK(s.OnEvent(MEv(GBE_EVT_DEFENSE, GBE_SIDE_BUY,  TD0 + 600)));  // held
+      ControlResult c = MkCtrl(GBE_CONTROL_CONTESTED, 0.0);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BOTH, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(r.has_setup && r.decision == GBE_BUY);
+      CHECK(r.reason == GBE_DEC_R_POLICY_UNBROKEN);
+      CHECK(r.kind == GBE_LEVEL_SUPPORT && !r.story_broken);
+      CHECK(r.story_defenses == 1);
+      CHECK(r.structural_dir == 1);                                    // bullish geometry
+   }
+   // (c) support BROKEN + policy BUY + coherence ON -> INCOHERENT (no candidate)
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_SELL, TD0 + 300)));  // SUPPORT
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_SELL, TD0 + 600)));  // broken
+      ControlResult c = MkCtrl(GBE_CONTROL_CONTESTED, 0.0);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BOTH, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(!r.has_setup && r.decision == GBE_WATCH);
+      CHECK(r.reason == GBE_DEC_R_INCOHERENT);
+      CHECK(r.structural_dir == -1);                                   // bearish geometry
+      CHECK(d.Setups() == 0 && d.Buys() == 0 && d.Sells() == 0);
+      CHECK(d.ReasonCount(GBE_DEC_R_INCOHERENT) == 1);
+   }
+   // (d) resistance HELD + policy BUY + coherence ON -> INCOHERENT
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK,  GBE_SIDE_BUY,  TD0 + 300)));  // RESISTANCE
+      CHECK(s.OnEvent(MEv(GBE_EVT_DEFENSE, GBE_SIDE_SELL, TD0 + 600)));  // held
+      ControlResult c = MkCtrl(GBE_CONTROL_CONTESTED, 0.0);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BOTH, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(!r.has_setup && r.reason == GBE_DEC_R_INCOHERENT);
+      CHECK(r.kind == GBE_LEVEL_RESISTANCE && !r.story_broken && r.structural_dir == -1);
+   }
+   // (e) coherence OFF = v1: the same support break becomes BUY again (the defect
+   //     the gate exists to prevent, reproduced on purpose as a control case)
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_SELL, TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_SELL, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_CONTESTED, 0.0);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BOTH, false));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(r.has_setup && r.decision == GBE_BUY);        // v1 behaviour, by explicit request
+      CHECK(r.structural_dir == -1);                      // the contradiction is still reported
+   }
+}
+
+// ---------------- 8. v2: allowed-direction filter ----------------
+void TestDecisionAllowedDirection()
+{
+   Print("-- Decision v2: a disallowed direction never reaches Risk");
+
+   // BUY_ONLY + SELL policies: the candidate is coherent but blocked, with its own reason
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_SELL, TD0 + 300)));  // SUPPORT
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_SELL, TD0 + 600)));  // broken -> bearish
+      ControlResult c = MkCtrl(GBE_CONTROL_SELLERS, -0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_SELL, GBE_DEC_SELL, false, 1, 1, 0, GBE_DEC_ALLOW_BUY_ONLY, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(!r.has_setup && r.decision == GBE_WATCH);
+      CHECK(r.reason == GBE_DEC_R_DIRECTION_BLOCKED);
+      CHECK(d.Sells() == 0 && d.Setups() == 0);
+      CHECK(d.ReasonCount(GBE_DEC_R_DIRECTION_BLOCKED) == 1);
+   }
+   // The same story with BOTH allowed -> SELL (the filter is what changed)
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_SELL, TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_SELL, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_SELLERS, -0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_SELL, GBE_DEC_SELL, false, 1, 1, 0, GBE_DEC_ALLOW_BOTH, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(r.has_setup && r.decision == GBE_SELL);
+      CHECK(r.reason == GBE_DEC_R_POLICY_BROKEN);
+      CHECK(d.Sells() == 1);
+   }
+   // SELL_ONLY blocks a BUY candidate
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_BUY, TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_BUY, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_BUYERS, 0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_SELL_ONLY, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(!r.has_setup && r.reason == GBE_DEC_R_DIRECTION_BLOCKED);
+      CHECK(d.Buys() == 0);
+   }
+   // BUY_ONLY lets the confirmed BUY through
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_BUY, TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_BUY, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_BUYERS, 0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BUY_ONLY, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(r.has_setup && r.decision == GBE_BUY);
+      CHECK(r.reason == GBE_DEC_R_POLICY_BROKEN);
+   }
+}
+
+// ---------------- 9. v2: the BUY-only family matrix ----------------
+void TestDecisionBuyOnlyMatrix()
+{
+   Print("-- Decision v2: only the two bullish shapes survive BUY_ONLY + coherence");
+
+   // shape 1: resistance broken
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_BUY, TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_BUY, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_BUYERS, 0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BUY_ONLY, true));
+      d.OnBar(TD0 + 600, s, c);
+      CHECK(d.Result().decision == GBE_BUY && d.Result().has_setup);
+   }
+   // shape 2: support held
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK,  GBE_SIDE_SELL, TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_REJECTION, GBE_SIDE_BUY, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_BUYERS, 0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BUY_ONLY, true));
+      d.OnBar(TD0 + 600, s, c);
+      DecisionResult r = d.Result();
+      CHECK(r.has_setup && r.decision == GBE_BUY);
+      CHECK(r.kind == GBE_LEVEL_SUPPORT && !r.story_broken);
+      CHECK(r.story_rejections == 1);
+   }
+   // shape 3: support broken -> blocked (never a BUY)
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_SELL, TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_SELL, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_SELLERS, -0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BUY_ONLY, true));
+      d.OnBar(TD0 + 600, s, c);
+      CHECK(!d.Result().has_setup && d.Result().reason == GBE_DEC_R_INCOHERENT);
+      CHECK(d.Buys() == 0);
+   }
+   // shape 4: resistance held -> blocked (never a BUY)
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK,  GBE_SIDE_BUY,  TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_DEFENSE, GBE_SIDE_SELL, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_SELLERS, -0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, false, 1, 1, 0, GBE_DEC_ALLOW_BUY_ONLY, true));
+      d.OnBar(TD0 + 600, s, c);
+      CHECK(!d.Result().has_setup && d.Result().reason == GBE_DEC_R_INCOHERENT);
+      CHECK(d.Buys() == 0);
+   }
+   // control veto still applies to the surviving BUY when the owner asks for it
+   {
+      CStoryEngine s; CHECK(MkStoryEng(s));
+      CHECK(s.OnEvent(MEv(GBE_EVT_ATTACK, GBE_SIDE_BUY, TD0 + 300)));
+      CHECK(s.OnEvent(MEv(GBE_EVT_BREAK,  GBE_SIDE_BUY, TD0 + 600)));
+      ControlResult c = MkCtrl(GBE_CONTROL_SELLERS, -0.5);
+      CDecisionEngine d;
+      CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_BUY, true, 1, 1, 0, GBE_DEC_ALLOW_BUY_ONLY, true));
+      d.OnBar(TD0 + 600, s, c);
+      CHECK(!d.Result().has_setup && d.Result().reason == GBE_DEC_R_CONTROL_CONFLICT);
+   }
+}
+
 void OnStart()
 {
    g_tests_run = 0;
@@ -484,5 +708,8 @@ void OnStart()
    TestDecisionFilters();
    TestDecisionEvidence();
    TestDecisionDeterminism();
+   TestDecisionCoherence();
+   TestDecisionAllowedDirection();
+   TestDecisionBuyOnlyMatrix();
    GBE_Summary();
 }
