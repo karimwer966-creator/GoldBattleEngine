@@ -35,7 +35,7 @@
 |---|---|---|
 | `GBE_CONTROL_LOGIC_VERSION` + `g_fp_ctrl` | مدخلات المحلّل | `[CONTROL] enabled` |
 | `GBE_STORY_LOGIC_VERSION` + `g_fp_story` | السعة | `[STORY] enabled` |
-| `GBE_DECISION_LOGIC_VERSION` + `g_fp_dec` | سياسات/فلاتر القرار | `[DECISION] enabled` |
+| `GBE_DECISION_LOGIC_VERSION` + `g_fp_dec` | سياسات/فلاتر القرار، **والاتساق البنيوي وحصر الاتجاه (v2)** | `[DECISION] enabled` + `[DECISION] constraints` |
 | `GBE_RISK_LOGIC_VERSION` + `g_fp_risk` | كل `RiskParams` | `[RISK] enabled` |
 | `GBE_EXEC_LOGIC_VERSION` + `g_fp_exec` | كل `ExecParams` + نوع البوابة | `[EXEC] enabled` |
 | `g_fp` (بصمة ملف الأحداث) | تكوين الكواشف | البانر + `[STORE]` |

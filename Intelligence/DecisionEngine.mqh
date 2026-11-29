@@ -11,6 +11,15 @@
 //| the strategy is the owner's, and it arrives as two inputs:       |
 //|   broken_policy   -> what a BROKEN story means                   |
 //|   unbroken_policy -> what an UNBROKEN, still-touched story means |
+//|                                                                  |
+//| v2 adds two OPTIONAL constraints, both owner inputs:              |
+//|   require_coherence -> the policy direction must agree with the   |
+//|     level's geometry: breaking a ceiling is bullish, breaking a   |
+//|     floor is bearish, a held floor is bullish, a held ceiling is  |
+//|     bearish. This is the definition of resistance/support, not a  |
+//|     threshold. Off = v1 behaviour (policy alone decides).        |
+//|   allowed -> a hard direction filter (BOTH / BUY_ONLY / SELL_ONLY)|
+//|     so a mode can never hand a disallowed direction to Risk.      |
 //| With the defaults (both GBE_DEC_NO_SIGNAL) the layer produces    |
 //| NOTHING: no candidate, no direction, no influence downstream.    |
 //|                                                                  |
@@ -42,9 +51,10 @@
 
 // Must be raised whenever Decision logic changes its results.
 // 1 = first version: ranking + input-driven policy + filters + evidence.
-#define GBE_DECISION_LOGIC_VERSION 1
+// 2 = + structural coherence gate + allowed-direction filter (two new inputs).
+#define GBE_DECISION_LOGIC_VERSION 2
 #define GBE_DEC_EVIDENCE            8   // capacity, not a tunable
-#define GBE_DEC_REASONS            10   // number of ENUM_GBE_DEC_REASON values
+#define GBE_DEC_REASONS            12   // number of ENUM_GBE_DEC_REASON values
 
 // The ONLY place a direction can come from. NO_SIGNAL is inert.
 enum ENUM_GBE_DEC_POLICY
@@ -52,6 +62,15 @@ enum ENUM_GBE_DEC_POLICY
    GBE_DEC_NO_SIGNAL = 0,
    GBE_DEC_BUY       = 1,
    GBE_DEC_SELL      = -1
+};
+
+// Hard direction filter. BOTH = no constraint (v1 behaviour).
+// The owner asks for "BUY only" modes with this, never with a special case.
+enum ENUM_GBE_DEC_ALLOWED_DIR
+{
+   GBE_DEC_ALLOW_BOTH      =  0,   // no constraint (v1 behaviour)
+   GBE_DEC_ALLOW_BUY_ONLY  =  1,   // a SELL candidate is never handed to Risk
+   GBE_DEC_ALLOW_SELL_ONLY = -1    // a BUY candidate is never handed to Risk
 };
 
 // Diagnostic only: names the branch a bar took. Never an event, never upstream.
@@ -66,7 +85,9 @@ enum ENUM_GBE_DEC_REASON
    GBE_DEC_R_COOLDOWN        = 6,
    GBE_DEC_R_CAPACITY        = 7,
    GBE_DEC_R_POLICY_BROKEN   = 8,   // policy consulted for a broken story
-   GBE_DEC_R_POLICY_UNBROKEN = 9    // policy consulted for an unbroken story
+   GBE_DEC_R_POLICY_UNBROKEN = 9,   // policy consulted for an unbroken story
+   GBE_DEC_R_INCOHERENT      = 10,  // policy direction contradicts the level's geometry
+   GBE_DEC_R_DIRECTION_BLOCKED = 11 // resolved direction is not allowed in this mode
 };
 
 struct DecisionParams
@@ -78,6 +99,8 @@ struct DecisionParams
    int                  min_story_events;  // >= 1
    int                  max_candidates;    // >= 0, 0 = mute; we report at most one per bar
    int                  cooldown_bars;     // >= 0, 0 = no cooldown
+   bool                 require_coherence; // v2: policy must agree with the level's geometry
+   ENUM_GBE_DEC_ALLOWED_DIR allowed;       // v2: hard direction filter
 
    void Reset()
    {
@@ -88,12 +111,16 @@ struct DecisionParams
       min_story_events = 0;
       max_candidates = 0;
       cooldown_bars = 0;
+      require_coherence = false;             // Reset() is inert; the caller opts in
+      allowed = GBE_DEC_ALLOW_BOTH;
    }
    bool Valid() const
    {
       if(!(min_story_events >= 1)) return false;
       if(!(max_candidates >= 0)) return false;   // 0 = valid but mute (reports nothing)
       if(!(cooldown_bars >= 0)) return false;
+      if(allowed != GBE_DEC_ALLOW_BOTH && allowed != GBE_DEC_ALLOW_BUY_ONLY &&
+         allowed != GBE_DEC_ALLOW_SELL_ONLY) return false;
       if(broken_policy != GBE_DEC_NO_SIGNAL && broken_policy != GBE_DEC_BUY && broken_policy != GBE_DEC_SELL) return false;
       if(unbroken_policy != GBE_DEC_NO_SIGNAL && unbroken_policy != GBE_DEC_BUY && unbroken_policy != GBE_DEC_SELL) return false;
       return true;
@@ -113,6 +140,8 @@ struct DecisionResult
    int               story_events;
    int               story_breaks;
    int               story_rejections;
+   int               story_defenses;   // v2: copied for diagnostics (never a threshold)
+   int               structural_dir;   // v2: +1 bullish / -1 bearish / 0 unknown (geometry of the level)
    bool              story_broken;
    ENUM_GBE_CONTROL  control;        // copied, never used as a threshold
    double            control_score;  // copied verbatim
@@ -133,6 +162,8 @@ struct DecisionResult
       story_events = 0;
       story_breaks = 0;
       story_rejections = 0;
+      story_defenses = 0;
+      structural_dir = 0;
       story_broken = false;
       control = GBE_CONTROL_CONTESTED;
       control_score = 0.0;
@@ -181,6 +212,19 @@ private:
       return (a.price < b.price);
    }
 
+   // The geometry of a level, not a threshold:
+   //   resistance broken  -> price went up through a ceiling -> +1 (bullish)
+   //   support    held    -> a floor held                      -> +1 (bullish)
+   //   support    broken  -> price went down through a floor    -> -1 (bearish)
+   //   resistance held    -> a ceiling held                    -> -1 (bearish)
+   // 0 = the kind cannot be derived, so no structural claim is made.
+   int StructuralDir(const int kind, const bool broken) const
+   {
+      if(kind == GBE_LEVEL_RESISTANCE) return broken ? 1 : -1;
+      if(kind == GBE_LEVEL_SUPPORT)    return broken ? -1 : 1;
+      return 0;
+   }
+
    void MixU(const ulong v)
    {
       m_fp ^= v;
@@ -207,6 +251,8 @@ private:
       MixU((ulong)(uint)m_p.max_candidates);
       MixU((ulong)(uint)m_p.cooldown_bars);
       MixU(m_p.require_control ? (ulong)1 : (ulong)0);
+      MixU((ulong)(uint)(m_p.allowed + 2));   // -1/0/+1 -> 1/2/3 (no negative cast)
+      MixU(m_p.require_coherence ? (ulong)1 : (ulong)0);
    }
 
    void AddEvidence(ulong &ev[], int &n, const ulong id)
@@ -296,6 +342,8 @@ public:
       m_result.story_events = best.events;
       m_result.story_breaks = best.breaks;
       m_result.story_rejections = best.rejections;
+      m_result.story_defenses = best.defenses;
+      m_result.structural_dir = StructuralDir(best.kind, best.broken);
       m_result.story_broken = best.broken;
       m_result.tf = best.tf;
       m_result.kind = best.kind;
@@ -311,6 +359,27 @@ public:
       const ENUM_GBE_DEC_POLICY pol = best.broken ? m_p.broken_policy : m_p.unbroken_policy;
       const int pol_reason = best.broken ? GBE_DEC_R_POLICY_BROKEN : GBE_DEC_R_POLICY_UNBROKEN;
       if(pol == GBE_DEC_NO_SIGNAL)         { EndBar(pol_reason); return; }
+
+      // v2: the policy may not contradict the level it is applied to. A broken
+      // support is a bearish structure; calling it BUY is not a strategy choice,
+      // it is a contradiction. Off = the owner keeps v1 behaviour explicitly.
+      if(m_p.require_coherence)
+      {
+         const int sdir = m_result.structural_dir;
+         if(sdir != 0)
+         {
+            const int pdir = (pol == GBE_DEC_BUY) ? 1 : -1;
+            if(pdir != sdir)               { EndBar(GBE_DEC_R_INCOHERENT); return; }
+         }
+      }
+
+      // v2: owner constraint. A disallowed direction never reaches Risk, and it
+      // is rejected here, with its own reason, not deep inside another layer.
+      if(m_p.allowed != GBE_DEC_ALLOW_BOTH)
+      {
+         const bool want_buy = (m_p.allowed == GBE_DEC_ALLOW_BUY_ONLY);
+         if(want_buy != (pol == GBE_DEC_BUY)) { EndBar(GBE_DEC_R_DIRECTION_BLOCKED); return; }
+      }
 
       if(m_p.require_control)
       {

@@ -96,6 +96,8 @@ input int                InpDecMinStoryEvents = 1;                      // أق�
 input int                InpDecMaxCandidates  = 1;                      // 0 = كتم؛ نُبلّغ مرشّحاً واحداً لكل شمعة على الأكثر
 input int                InpDecCooldownBars   = 0;                      // 0 = بلا تهدئة (لا مسافة مخترعة)
 input bool               InpDecLogEveryBar    = false;                  // سطر تشخيصي لكل شمعة (سجل كبير)
+input bool               InpDecRequireCoherence = true;                  // v2: اتجاه السياسة يجب ألا يناقض هندسة المستوى (كسر سقف=صعود، كسر أرضية=هبوط)
+input ENUM_GBE_DEC_ALLOWED_DIR InpDecAllowedDirection = GBE_DEC_ALLOW_BOTH; // v2: فلتر اتجاه صلب (BOTH/BUY_ONLY/SELL_ONLY)
 
 // ---- طبقة المخاطرة (Risk) ----
 // لا حد مالي واحد هنا له قيمة افتراضية «معقولة»: كلها 0 = غير مهيّأ ⇒ رفض صريح.
@@ -110,6 +112,7 @@ input double             InpRiskMaxMarginPct    = 0.0;     // 0 = فحص اله�
 input int                InpRiskDupBars         = 0;       // نافذة منع تكرار المستوى (0 = مطفأة)
 input int                InpRiskCooldownBars    = 0;       // تهدئة بين القبولات (0 = مطفأة)
 input bool               InpRiskLogEveryBar     = false;   // سطر تشخيصي لكل شمعة
+input bool               InpRiskLiveSnapshot    = true;    // v1.20.4: اقرأ لقطة الحساب/المراكز من المنصّة كل شمعة (حيّ فقط؛ التيستر يبقى مجمّداً)
 
 // ---- طبقة التنفيذ (Execution) ----
 // الإرسال الحقيقي يحتاج المفاتيح الثلاثة معاً (AUTO + القفل + الإذن) وإلا فالبوابة جافة.
@@ -184,6 +187,9 @@ ulong  g_sym_hash   = 0;       // بصمة الرمز (لأصل النية لا 
 long   g_txn_seen   = 0;       // أحداث OnTradeTransaction المستلمة
 long   g_txn_applied = 0;      // إشعارات غيّرت معاملة فعلاً (لا الصفقات الغريبة ولا المكرّرة)
 int    g_deal_foreign = 0;     // صفقات لا تخصّ أي حجز (تُطبع أول 5 فقط، ثم تُعدّ بصمت)
+long   g_acct_refresh  = 0;    // مرات تغيّرت لقطة الحساب فعلاً في التشغيل الحي
+long   g_acct_fail     = 0;    // مرات تعذّرت قراءة اللقطة الحيّة
+long   g_acct_same     = 0;    // مرات كانت اللقطة مطابقة للسابقة
 long   g_data_bad      = 0;    // شموع غير قابلة للاستخدام (INVALID_MARKET_DATA)
 long   g_data_wait     = 0;    // مرات انتظار التاريخ (INSUFFICIENT_HISTORY)
 long   g_bars_done  = 0;       // شموع M5 المعالجة بعد الـ warm-up
@@ -275,6 +281,8 @@ string DecReasonName(const int r)
       case GBE_DEC_R_CAPACITY:         return "CAPACITY";
       case GBE_DEC_R_POLICY_BROKEN:    return "POLICY_BROKEN";
       case GBE_DEC_R_POLICY_UNBROKEN:  return "POLICY_UNBROKEN";
+      case GBE_DEC_R_INCOHERENT:       return "INCOHERENT";
+      case GBE_DEC_R_DIRECTION_BLOCKED: return "DIRECTION_BLOCKED";
       default:                         return "NONE";
    }
 }
@@ -284,6 +292,22 @@ string KindName(const int k)
    if(k > 0) return "RES";
    if(k < 0) return "SUP";
    return "-";
+}
+
+// v2: اتجاه البنية الذي تفرضه هندسة المستوى (+1 صعود، -1 هبوط، 0 غير معروف).
+string StructDirName(const int d)
+{
+   if(d > 0) return "BULLISH";
+   if(d < 0) return "BEARISH";
+   return "unknown";
+}
+
+// v2: فلتر الاتجاه بصيغة مقروءة (يدخل السجل فقط، لا يقرّر شيئاً).
+string AllowedDirName(const ENUM_GBE_DEC_ALLOWED_DIR a)
+{
+   if(a == GBE_DEC_ALLOW_BUY_ONLY)  return "BUY_ONLY";
+   if(a == GBE_DEC_ALLOW_SELL_ONLY) return "SELL_ONLY";
+   return "BOTH";
 }
 
 // ملخّص الأدلة كقائمة معرّفات (يُبنى عند الطباعة فقط، لا في المسار الحي)
@@ -307,6 +331,8 @@ void FillDecisionParams(DecisionParams &p)
    p.min_story_events = InpDecMinStoryEvents;
    p.max_candidates = InpDecMaxCandidates;
    p.cooldown_bars = InpDecCooldownBars;
+   p.require_coherence = InpDecRequireCoherence;
+   p.allowed = InpDecAllowedDirection;
 }
 
 // بصمة مستقلة لطبقة القرار: إصدارها + كل مدخلاتها. لا تدخل في بصمة ملف الأحداث
@@ -322,6 +348,9 @@ ulong DecisionFingerprint()
    f.AddInt("min_events", InpDecMinStoryEvents);
    f.AddInt("max_candidates", InpDecMaxCandidates);
    f.AddInt("cooldown", InpDecCooldownBars);
+   // v1.20.4 (decision v2): the two new constraints enter the fingerprint.
+   f.AddInt("allowed_dir", (long)InpDecAllowedDirection);
+   f.AddInt("coherence", InpDecRequireCoherence ? 1 : 0);
    return f.Value();
 }
 
@@ -822,6 +851,8 @@ ulong RiskFingerprint()
    f.AddDouble("margin_pct", InpRiskMaxMarginPct);
    f.AddInt("dup", InpRiskDupBars);
    f.AddInt("cooldown", InpRiskCooldownBars);
+   // v1.20.4: يحدّد أي لقطة يُقيَّم عليها (حيّة أم لقطة التهيئة) ⇒ يدخل البصمة.
+   f.AddInt("live_acct", InpRiskLiveSnapshot ? 1 : 0);
    return f.Value();
 }
 
@@ -886,6 +917,12 @@ bool ApplyTestSignal(DecisionResult &d, const datetime t, const double close)
    d.Reset();
    d.has_setup     = true;
    d.decision      = (((k % 2) == 0) ? GBE_BUY : GBE_SELL);
+   // الخانق النهائي: في وضع BUY_ONLY لا يخرج SELL من هذا المسار أيضاً (يُسقط الدور، لا يُحوَّل).
+   if(InpDecAllowedDirection != GBE_DEC_ALLOW_BOTH)
+   {
+      const bool buy_side = (d.decision == GBE_BUY);
+      if(((InpDecAllowedDirection == GBE_DEC_ALLOW_BUY_ONLY)) != buy_side) { d.Reset(); return false; }
+   }
    d.tf            = PERIOD_M5;
    d.kind          = GBE_LEVEL_RESISTANCE;
    d.price         = close;
@@ -912,7 +949,42 @@ void ReplayRiskExecBar(const datetime t, const double close, CStoryEngine &rs, C
 }
 
 // فحص إعادة الإنتاج للمخاطرة والتنفيذ معاً في مرور واحد، بنفس ترتيب التغذية الحي.
-// اللقطة المستخدمة هي g_spec / g_acct المجمّدتان عند التهيئة: لا تُقرأ حالة الحساب اليوم.
+// v1.20.4 (بدل التعليق القديم «لا تُقرأ حالة الحساب اليوم»):
+// في التشغيل الحي تُقرأ اللقطة من المنصّة قبل كل تقييم مخاطرة، لأن InpRiskMaxPositions
+// والحدّ التراكمي يجب أن يريا المراكز القائمة فعلاً. في التيستر تبقى اللقطة مجمّدة
+// عمداً: فحص الإعادة يعيد بناء الجلسة من نفس لقطة التهيئة، ولو تحرّكت اللقطة هنا
+// لصار كل فرق إعادة «MISMATCH» كاذباً. اللقطة لا تدخل أي بصمة.
+
+bool SameSnapshot(const AccountSnapshot &a, const AccountSnapshot &b)
+{
+   return a.open_positions == b.open_positions &&
+          a.open_risk_unknown == b.open_risk_unknown &&
+          MathAbs(a.equity - b.equity) < 0.005 &&
+          MathAbs(a.balance - b.balance) < 0.005 &&
+          MathAbs(a.margin_free - b.margin_free) < 0.005 &&
+          MathAbs(a.open_risk_money - b.open_risk_money) < 0.005;
+}
+
+void RefreshAccountSnapshot()
+{
+   if(!InpRiskLiveSnapshot) return;
+   if(MQLInfoInteger(MQL_TESTER)) return;          // التيستر: لقطة التهيئة
+   AccountSnapshot fresh;
+   if(!g_risk_adapter.LoadAccountWithRisk(fresh, _Symbol, g_spec))
+   {
+      g_acct_fail++;
+      if(g_acct_fail <= 5)
+         PrintFormat("[RISK] account snapshot unreadable (err=%d) - keeping the previous one (fail-closed: the manager decides with what it has)",
+                     GetLastError());
+      return;
+   }
+   if(SameSnapshot(fresh, g_acct)) { g_acct_same++; return; }
+   g_acct = fresh;
+   g_acct_refresh++;
+   PrintFormat("[RISK] account snapshot refreshed (live) | equity=%.2f balance=%.2f free_margin=%.2f positions=%d open_risk=%.2f unknown_stops=%d | refreshes=%I64d",
+               g_acct.equity, g_acct.balance, g_acct.margin_free, g_acct.open_positions,
+               g_acct.open_risk_money, g_acct.open_risk_unknown, g_acct_refresh);
+}
 void ReplayRiskExecCheck()
 {
    if(!g_risk_on) return;
@@ -1115,6 +1187,7 @@ int OnInit()
    g_fp_story = 0; g_story_fed = 0; g_fp_dec = 0; g_fp_risk = 0; g_fp_exec = 0; g_sym_hash = 0; g_txn_seen = 0; g_txn_applied = 0;
    g_deal_foreign = 0;
    g_data_bad = 0; g_data_wait = 0;
+   g_acct_refresh = 0; g_acct_fail = 0; g_acct_same = 0;
 
    if(!g_events.Init(512))                            return INIT_FAILED;
    if(!g_data.Init(_Symbol, InpM5Bars, InpHtfBars))   return INIT_FAILED;
@@ -1388,6 +1461,10 @@ int OnInit()
                DecPolicyName(InpDecBrokenPolicy), DecPolicyName(InpDecUnbrokenPolicy),
                (InpDecRequireControl == GBE_CTRL_AGREE) ? "veto(AGREE)" : "ignored", InpDecMinStoryEvents, InpDecMaxCandidates,
                InpDecCooldownBars, GBE_Hex64(g_fp_dec));
+   // سطر جديد (v1.20.4): قيدا v2 صريحان، وحدودهما الهندسية.
+   PrintFormat("[DECISION] constraints | allowed_dir=%s | coherence=%s | geometry: RES+broken=BULLISH, SUP+hold=BULLISH, SUP+broken=BEARISH, RES+hold=BEARISH | version=%d",
+               AllowedDirName(InpDecAllowedDirection), InpDecRequireCoherence ? "ON" : "off",
+               GBE_DECISION_LOGIC_VERSION);
    if(g_risk_on)
       PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | margin_pct=%.4f | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d | risk config=%s",
                   GBE_RISK_LOGIC_VERSION, g_rp.volume_lots, g_rp.sl_points, g_rp.tp_points, g_rp.max_risk_money,
@@ -1526,6 +1603,15 @@ void OnTick()
                            TimeToString(dr_dec.bar_time, TIME_DATE|TIME_MINUTES), DecName(dr_dec.decision),
                            DecReasonName(dr_dec.reason), g_decision.Setups());
             }
+            // سطر جديد (v1.20.4): يُطبع عند وجود إعداد فعلي فقط، لا لكل شمعة.
+            if(dr_dec.has_setup)
+               PrintFormat("[DECISION] setup | bar=%s kind=%s state=%s structural=%s policy=%s control=%s events=%d (breaks=%d rejections=%d defenses=%d) evidence=%d reason=%s -> %s",
+                           TimeToString(dr_dec.bar_time, TIME_DATE|TIME_MINUTES), KindName(dr_dec.kind),
+                           dr_dec.story_broken ? "BROKEN" : "UNBROKEN", StructDirName(dr_dec.structural_dir),
+                           DecPolicyName(dr_dec.story_broken ? InpDecBrokenPolicy : InpDecUnbrokenPolicy),
+                           CtrlName(dr_dec.control), dr_dec.story_events, dr_dec.story_breaks,
+                           dr_dec.story_rejections, dr_dec.story_defenses, dr_dec.evidence_count,
+                           DecReasonName(dr_dec.reason), DecName(dr_dec.decision));
          }
 
          // Risk: بعد قرار الشمعة، مرة واحدة، بنفس اللقطة المجمّدة (لا قراءة منصّة على هذا المسار).
@@ -1533,6 +1619,7 @@ void OnTick()
          rr_dec.Reset();
          if(g_risk_on)
          {
+            RefreshAccountSnapshot();     // v1.20.4: لقطة حيّة قبل كل تقييم (حيّ فقط)
             RiskRequest rq;
             FillRiskRequest(dr_dec, rq);
             g_risk.Evaluate(rq, g_spec, g_acct);

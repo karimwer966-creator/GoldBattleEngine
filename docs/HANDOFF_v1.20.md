@@ -253,3 +253,102 @@ demo_only، REAL BLOCKED، قفل الإفراج، إذن الإرسال، `RECO
 
 **F7 المطلوب الآن (8 برامج):** `TestRegistry` · `TestExec` · `TestRecon` · `TestPerf` ·
 `TestIntegration` · `GoldBattleEngine.mq5` · `TestLevels` · و`GoldBattleEngine.ex5` مميز (لا يُرفع).
+
+## 9. ما تغيّر في v1.20.4 — قرار v2 (تأكيد شراء) + لقطة حساب حيّة
+
+### 9.1 لماذا تغيّر عقد القرار
+
+في v1 كان الاتجاه يأتي **من السياسة وحدها**: `broken_policy` لأي قصة مكسورة و`unbroken_policy`
+لأي قصة غير مكسورة، **دون نظر إلى نوع المستوى**. النتيجة: قصة دعم مكسورة (بنية هابطة) كانت تخرج
+`BUY` إذا كانت `broken_policy=BUY`. هذا تناقض بنيوي، لا خيار استراتيجي.
+
+v2 يضيف قيدين، كلاهما مدخل مالك، والافتراضات الإنتاجية تبقى خاملة
+(`InpDecEnabled=false` والسياستان `NO_SIGNAL`):
+
+| المدخل | المعنى | الافتراضي |
+|---|---|---|
+| `InpDecRequireCoherence` | اتجاه السياسة يجب ألا يناقض هندسة المستوى | `true` |
+| `InpDecAllowedDirection` | فلتر اتجاه صلب: `BOTH` / `BUY_ONLY` / `SELL_ONLY` | `BOTH` |
+
+الهندسة (تعريف المستوى، لا عتبة):
+`مقاومة مكسورة = صعود` · `دعم صامد = صعود` · `دعم مكسور = هبوط` · `مقاومة صامدة = هبوط`.
+
+بهذا تصبح «العائلتان» المتسقتان فقط:
+- **عائلة شراء**: `broken_policy=BUY` و`unbroken_policy=BUY` ⇒ تُطلق على (مقاومة مكسورة) و(دعم صامد)،
+  وترفض (دعم مكسور) و(مقاومة صامدة) بسبب `INCOHERENT`.
+- **عائلة بيع**: السياستان `SELL` ⇒ العكس تماماً.
+
+### 9.2 ترتيب البوابات في v2 (داخل `CDecisionEngine::OnBar`)
+
+`enabled` ← `policy != NO_SIGNAL` ← اختيار أفضل قصة ← `events >= min_story_events` ← `cooldown`
+← **السياسة** ← **الاتساق (INCOHERENT)** ← **فلتر الاتجاه (DIRECTION_BLOCKED)** ← فيتو التحكّم
+(`CONTROL_CONFLICT`) ← `max_candidates` ← إعداد.
+
+سببان جديدان (append-only): `GBE_DEC_R_INCOHERENT = 10`، `GBE_DEC_R_DIRECTION_BLOCKED = 11`،
+و`GBE_DEC_REASONS` صار 12. `GBE_DECISION_LOGIC_VERSION = 2`.
+
+**ضمانة «لا SELL في وضع BUY_ONLY»**: مصدر الاتجاه الوحيد في المستودع هو `CDecisionEngine`،
+ومسار الاختبار الصناعي `ApplyTestSignal` صار يمرّ بنفس الفلتر أيضاً (يُسقط الدور، لا يحوّله).
+`CRiskManager` ينسخ الاتجاه من نتيجة القرار، و`CTradeExecutor` ينسخه من نتيجة المخاطرة،
+ولا يوجد مسار آخر يخترع اتجاهاً. الفلتر في طبقة القرار هو نقطة الحسم الوحيدة.
+
+### 9.3 البصمات (تغيّرت — متوقّع ومعلن)
+
+الطريقة: `CFingerprint` = FNV-1a 64 على `"name=value;"`. أُعيد إنتاج القيم الموثّقة حرفياً
+(`dec config=10C2FB88251560EF` و`config=EFAAEAF1CE71C0B0` من سجلك) ثم حُسبت القيم الجديدة:
+
+| البصمة | قبل | بعد |
+|---|---|---|
+| `dec config` (افتراضي خامل) | `10C2FB88251560EF` | **`3373D7E3A2045785`** |
+| `dec config` (BUY_ONLY + سياستان BUY) | — | **`2B2B3F9FAFE7EAB7`** |
+| `dec config` (نفسه + فيتو التحكّم AGREE) | — | **`DEE75EC7D764FCFC`** |
+| `risk fp` (افتراضي) | `69FC67C83AC5CBD7` | **`9BE21A16C5FE0453`** |
+| `config` (بصمة المحرّك/ملف الأحداث) | `EFAAEAF1CE71C0B0` | **بلا تغيير** |
+
+بصمة ملف الأحداث لم تتغيّر عمداً: مدخلات القرار والمخاطرة لا تغيّر الأحداث المسجّلة، فلا أرشفة.
+
+### 9.4 لقطة الحساب الحيّة (`InpRiskLiveSnapshot`, افتراضي `true`)
+
+قبل كل تقييم مخاطرة في **التشغيل الحي** تُقرأ `PositionsTotal()` والمراكز الخاصة بالرمز
+والهامش الحر من المنصّة (`RiskAdapter::LoadAccountWithRisk`)، بدل لقطة التهيئة. تُطبع مرة عند
+كل تغيّر: `[RISK] account snapshot refreshed (live) | equity=… positions=… open_risk=…`.
+**في التيستر تبقى اللقطة مجمّدة**: فحص الإعادة يعيد بناء الجلسة من لقطة التهيئة نفسها، ولو
+تحرّكت لصار كل فرق إعادة «MISMATCH» كاذباً. اللقطة لا تدخل أي بصمة.
+
+### 9.5 D1–D4 (مراجعة PR #6) — حالتها الفعلية
+
+كلها **مُصلحة ومنشورة منذ v1.20.2** (PR #7)، وتحقّقتُ منها في الكود الحالي قبل هذه النسخة:
+
+| العيب | موضعه الآن | الاختبار |
+|---|---|---|
+| D1 التكرار قبل تراكم الحجم | `CTradeExecutor::OnDealFill` — `SeenDeal` أولاً قبل أي تعديل | `TestRecon` §«duplicate partial» |
+| D2 صفقة متأخرة لـ`UNKNOWN` | `ApplyState` ينقل الدلو والسبب مرة واحدة | `TestRecon` (متأخرة كاملة/جزئية) |
+| D3 نتيجة صريحة للصفقة | `OnDealFill` ترجع `ENUM_GBE_DEAL_RESULT`؛ الـEA يعدّ `APPLIED` فقط | `TestRecon` §12 |
+| D4 تذكرة الأمر فقط | `CRealGateway`: `ack.ticket = res.order` وحدها | `TestRecon::TestRealGatewayGuards` |
+
+### 9.6 سطور جديدة (ولا سطر قديم تغيّر)
+
+```
+[DECISION] constraints | allowed_dir=BUY_ONLY | coherence=ON | geometry: RES+broken=BULLISH, SUP+hold=BULLISH, SUP+broken=BEARISH, RES+hold=BEARISH | version=2
+[DECISION] setup | bar=… kind=RES state=BROKEN structural=BULLISH policy=BUY control=BUYERS events=3 (breaks=1 rejections=0 defenses=0) evidence=2 reason=POLICY_BROKEN -> BUY
+[RISK] account snapshot refreshed (live) | equity=… balance=… free_margin=… positions=… open_risk=… unknown_stops=… | refreshes=…
+```
+
+### 9.7 اختبارات جديدة
+
+- `TestDecision`: `TestDecisionCoherence` (6 حالات)، `TestDecisionAllowedDirection` (4)،
+  `TestDecisionBuyOnlyMatrix` (5) — منها حالة ضبط تُظهر أن **إطفاء** الاتساق يعيد عيب v1.
+- `TestIntegration`: `TestIntegrationConfirmedBuy` — أربعة أشكال: مقاومة مكسورة→BUY→تعبئة وهمية،
+  دعم صامد→BUY→تعبئة وهمية، دعم مكسور/مقاومة صامدة→لا شيء يخرج، مع `Buys=2, Sells=0`.
+- تكرار الصفقة الجزئية: مغطّى مسبقاً في `TestRecon` (لا حاجة لاختبار جديد، والقاعدة: لا تكرار بلا سبب).
+
+### 9.8 حدود معلنة جديدة
+
+1. **لم يُترجم ولم يُشغَّل** هنا (لا MetaEditor/MT5).
+2. الاتساق **قيد بنيوي** لا عتبة، لكنه يقيّد «تداول الارتداد» (fade): من يريد عكس الهندسة يُطفئ
+   `InpDecRequireCoherence` صراحةً ويرى العيب في السجل (`structural=BEARISH … -> BUY`).
+3. فلتر الاتجاه في طبقة القرار فقط (بالتصميم): لا فلتر ثانٍ في المخاطرة/التنفيذ، لأن مصدر الاتجاه واحد.
+4. `TestLevels` وكل تشغيل وسيط يحتاجان طرفية.
+
+**F7 المطلوب الآن (6 برامج):** `TestDecision` · `TestIntegration` · `TestRisk` · `TestRecon` ·
+`GoldBattleEngine.mq5` · و`GoldBattleEngine.ex5` مميز (لا يُرفع).

@@ -245,3 +245,21 @@ Nothing in Stage C starts before those six are answered and the word **"Stage C 
 - touch `ControlAnalyzer.mqh`, `TestControl.mq5`, `Types.mqh` layout or `sizeof(MarketEvent)`;
 - claim a speed, a win rate, a profitability or any measured result that has not been measured;
 - start before **"Stage C approved"** — and, per the stage order you set, before Stage B has one real run behind it.
+
+## عقد القرار v2 (v1.20.4) — ملحق
+
+الطبقة كانت في v1 تأخذ الاتجاه من السياسة وحدها. v2 يضيف قيدين (تفاصيلهما الكاملة في
+`docs/HANDOFF_v1.20.md` §9):
+
+| القيد | المدخل | الأثر |
+|---|---|---|
+| اتساق بنيوي | `InpDecRequireCoherence` | اتجاه السياسة يجب أن يوافق هندسة المستوى: `RES+مكسور=صعود`، `SUP+صامد=صعود`، `SUP+مكسور=هبوط`، `RES+صامد=هبوط`. المخالفة ⇒ `INCOHERENT` |
+| فلتر اتجاه | `InpDecAllowedDirection` | `BUY_ONLY`/`SELL_ONLY` يرفض المرشّح المعاكس بـ`DIRECTION_BLOCKED` قبل المخاطرة |
+
+الترتيب: `enabled` ← `policy` ← أفضل قصة ← `min_events` ← `cooldown` ← السياسة ← **الاتساق** ←
+**فلتر الاتجاه** ← فيتو التحكّم ← `max_candidates`. الإصدار `GBE_DECISION_LOGIC_VERSION = 2`،
+والأسباب `INCOHERENT = 10` و`DIRECTION_BLOCKED = 11` (append-only، والعدد 12).
+
+**سلسلة ضمان «لا SELL في BUY_ONLY»:** `CDecisionEngine` هو المصدر الوحيد للاتجاه (ومسار
+`InpTestSignal` الصناعي يمرّ بالفلتر نفسه) ⇒ `CRiskManager` ينسخ الاتجاه من نتيجة القرار ⇒
+`CTradeExecutor` ينسخه من نتيجة المخاطرة. لا توجد طبقة ثانية تخترع اتجاهاً، ولذلك لا فلتر مكرر.
