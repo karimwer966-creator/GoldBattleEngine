@@ -34,6 +34,17 @@ RiskResult MkApproved(const datetime t, const double price = 2000.0, const ENUM_
    return r;
 }
 
+// A request the risk layer did not approve: the executor must not send.
+RiskResult MkNotApproved(const datetime t)
+{
+   RiskResult r;
+   r.Reset();
+   r.approved = false;
+   r.reason = GBE_RISK_R_NO_REQUEST;
+   r.bar_time = t;
+   return r;
+}
+
 void MkParamsC(ExecParams &p, const int max_open = 8, const int timeout = 5,
                const int dedup = 0, const bool kill = false)
 {
@@ -82,11 +93,15 @@ private:
    uint   m_code;
    bool   m_ok;
    double m_price;
+   ulong  m_next;        // v5: a live reservation owns its ticket, so two
+                         // accepted sends must never share one
+   bool   m_cancel_ok;
 
 public:
-   CAckStub() { m_code = 0; m_ok = false; m_price = 0.0; }
+   CAckStub() { m_code = 0; m_ok = false; m_price = 0.0; m_next = 4242; m_cancel_ok = false; }
    void Config(const uint code, const bool ok, const double price)
    { m_code = code; m_ok = ok; m_price = price; }
+   void ConfigCancel(const bool ok) { m_cancel_ok = ok; }
 
    virtual int    Kind() const { return GBE_GW_DRYRUN; }
    virtual string Name() const { return "ackstub"; }
@@ -96,7 +111,50 @@ public:
       ack.Reset();
       ack.code   = (int)m_code;
       ack.ok     = m_ok;
-      ack.ticket = 4242;
+      // An accepted order gets a fresh ticket (a broker never reuses one). A
+      // refusal keeps the fixed 4242 so that the "a refusal that came with a
+      // ticket keeps it" rule stays covered.
+      ack.ticket = m_ok ? m_next++ : 4242;
+      ack.fill_price = m_price;
+      if(!m_ok) ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;
+      return m_ok;
+   }
+
+   // Only the R5 sequence confirms a cancel; the default matches the base
+   // gateway (not implemented), so every other test keeps its behaviour.
+   virtual bool Cancel(const ulong ticket, GatewayAck &ack)
+   {
+      ack.Reset();
+      ack.reason = m_cancel_ok ? GBE_EXEC_R_OK : GBE_EXEC_R_GATEWAY_NOT_IMPLEMENTED;
+      return m_cancel_ok;
+   }
+};
+
+// R3 only: a broker that (impossibly) hands one ticket to two orders. Real
+// tickets are unique; this stub exists to prove the executor refuses to bind
+// one ticket to two live reservations.
+class CFixedTicketStub : public CGBE_Gateway
+{
+private:
+   uint   m_code;
+   bool   m_ok;
+   double m_price;
+   ulong  m_ticket;
+
+public:
+   CFixedTicketStub() { m_code = 0; m_ok = true; m_price = 0.0; m_ticket = 0; }
+   void Config(const uint code, const bool ok, const double price, const ulong ticket)
+   { m_code = code; m_ok = ok; m_price = price; m_ticket = ticket; }
+
+   virtual int    Kind() const { return GBE_GW_DRYRUN; }
+   virtual string Name() const { return "fixedticketstub"; }
+
+   virtual bool Send(const OrderIntent &in, GatewayAck &ack)
+   {
+      ack.Reset();
+      ack.code       = (int)m_code;
+      ack.ok         = m_ok;
+      ack.ticket     = m_ticket;
       ack.fill_price = m_price;
       if(!m_ok) ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;
       return m_ok;
@@ -844,6 +902,148 @@ void TestDealAccounting()
                y.DealNoOrder(), z.DealNoVolume(), y.Overfilled(), y.OverfillVolume());
 }
 
+// ---------------- R2. two accepted submissions, two tickets ----------------
+// Guards the fixture itself: a mock that hands the same ticket to every order
+// hides the very rule v5 added, and would silently turn later sends into
+// UNKNOWN outcomes.
+void TestTicketUniqueness()
+{
+   Print("-- Recon R2: two accepted submissions get distinct tickets, both filled");
+
+   ExecParams p;
+   MkParamsC(p);
+   CAckStub gw;
+   gw.Config(TRADE_RETCODE_DONE, true, 2000.0);
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+   x.OnBar(MkApproved(TC0 + 300, 2001.0), gw, 1);
+
+   CHECK(x.Filled() == 2);
+   CHECK(x.FilledMock() == 2 && x.FilledDemo() == 0);
+   CHECK(x.Partial() == 0 && x.Unknown() == 0 && x.Rejected() == 0);
+
+   Transaction t0, t1;
+   CHECK(x.JournalAt(0, t0));            // newest = the second submission
+   CHECK(x.JournalAt(1, t1));            // older  = the first submission
+   CHECK(t0.state == GBE_TXN_FILLED && t1.state == GBE_TXN_FILLED);
+   CHECK(t0.ticket != 0 && t1.ticket != 0);
+   CHECK(t0.ticket != t1.ticket);        // never one ticket for two orders
+   CHECK(t0.ticket == t1.ticket + 1);    // and the fixture hands them out in order
+}
+
+// ---------------- R3. a duplicated live ticket is refused, not bound --------
+// The rule is exercised on purpose here: today it is only exercised by accident
+// when a fixture reuses a ticket, which is how four assertions went red.
+void TestDuplicateTicketSafety()
+{
+   Print("-- Recon R3: a duplicated live ticket becomes UNKNOWN, the original survives");
+
+   ExecParams p;
+   MkParamsC(p);
+   CFixedTicketStub gw;
+   gw.Config(TRADE_RETCODE_DONE_PARTIAL, true, 2000.0, (ulong)7777);
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+   CHECK(x.Partial() == 1 && x.Filled() == 0);
+   CHECK(x.RegistryOpen() == 1 && x.RegistryReleased() == 0);
+
+   // The same ticket for a second order: it is never bound to a second record.
+   x.OnBar(MkApproved(TC0 + 300, 2001.0), gw, 1);
+   CHECK(x.Partial() == 1);              // the original bucket is untouched
+   CHECK(x.Filled() == 0);
+   CHECK(x.Unknown() == 1);              // the duplicate is counted once
+   CHECK(x.Rejected() == 0);
+   CHECK(x.RegistryOpen() == 2);         // both reservations are still held
+   CHECK(x.RegistryReleased() == 0);     // nothing was released
+
+   Transaction t;
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_UNKNOWN);
+   CHECK(t.ticket == 0);                 // an ambiguous ticket is never stored
+
+   // The original still answers to its own ticket: its deals still apply.
+   CHECK(x.OnDealFill((ulong)7777, (ulong)9101, 2000.5, 0.05) == GBE_DEAL_APPLIED);
+   CHECK(x.Partial() == 1 && x.Unknown() == 1);
+   CHECK(x.OnDealFill((ulong)7777, (ulong)9102, 2000.6, 0.05) == GBE_DEAL_APPLIED);
+   CHECK(x.Filled() == 1);
+   CHECK(x.Partial() == 0);
+   CHECK(x.Unknown() == 1);              // a stuck duplicate is not laundered
+   CHECK(x.RegistryOpen() == 1);         // only the unresolved UNKNOWN remains
+}
+
+// ---------------- R4. an UNKNOWN stays open, bar after bar -----------------
+void TestUnknownStaysOpen()
+{
+   Print("-- Recon R4: an UNKNOWN reservation stays open across bars");
+
+   ExecParams p;
+   MkParamsC(p);
+   CAckStub gw;
+   gw.Config(TRADE_RETCODE_REQUOTE, false, 0.0);   // no clean answer
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+   CHECK(x.Unknown() == 1 && x.Rejected() == 0);
+   CHECK(x.RegistryOpen() == 1);
+   CHECK(x.RegistryReleased() == 0);
+
+   // Four more bars with nothing approved: no new intent, no release.
+   for(int k = 1; k <= 4; k++)
+      x.OnBar(MkNotApproved(TC0 + 300 * k), gw, 1);
+
+   CHECK(x.Unknown() == 1);              // never re-counted
+   CHECK(x.Intents() == 1);              // and never retried
+   CHECK(x.RegistryOpen() == 1);         // still held
+   CHECK(x.RegistryReleased() == 0);     // never released
+}
+
+// ---------------- R5. counters conserve across a mixed sequence ------------
+void TestCounterConservation()
+{
+   Print("-- Recon R5: counter conservation across FILLED/PARTIAL/REJECTED/UNKNOWN/EXPIRED");
+
+   ExecParams p;
+   MkParamsC(p, 8, 2, 0);                // a 2-bar timeout so the SENT can expire
+   CAckStub gw;
+   gw.ConfigCancel(true);                // this gateway confirms a cancel
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   gw.Config(TRADE_RETCODE_DONE, true, 2000.0);           // -> FILLED
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+   gw.Config(TRADE_RETCODE_DONE_PARTIAL, true, 2001.0);   // -> PARTIAL
+   x.OnBar(MkApproved(TC0 + 300, 2001.0), gw, 1);
+   gw.Config(TRADE_RETCODE_REJECT, false, 0.0);           // -> REJECTED
+   x.OnBar(MkApproved(TC0 + 600, 2002.0), gw, 1);
+   gw.Config(TRADE_RETCODE_REQUOTE, false, 0.0);          // -> UNKNOWN
+   x.OnBar(MkApproved(TC0 + 900, 2003.0), gw, 1);
+   gw.Config(TRADE_RETCODE_PLACED, true, 0.0);            // -> SENT, ages out later
+   x.OnBar(MkApproved(TC0 + 1200, 2004.0), gw, 1);
+
+   CHECK(x.Intents() == 5);
+   CHECK(x.Filled() == 1);
+   CHECK(x.Partial() == 1);
+   CHECK(x.Rejected() == 1);
+   CHECK(x.Unknown() == 1);
+   CHECK(x.Expired() == 0);              // SENT is not an outcome yet
+
+   // Two more bars, nothing approved: the PLACED order ages out and its
+   // confirmed cancel becomes EXPIRED.
+   x.OnBar(MkNotApproved(TC0 + 1500), gw, 1);
+   x.OnBar(MkNotApproved(TC0 + 1800), gw, 1);
+
+   CHECK(x.Expired() == 1);
+   CHECK(x.Filled() == 1 && x.Partial() == 1 && x.Rejected() == 1 && x.Unknown() == 1);
+   CHECK(x.Intents() == 5);              // nothing was re-sent
+   // Conservation: every intent sits in exactly one outcome bucket.
+   CHECK(x.Filled() + x.Partial() + x.Rejected() + x.Unknown() + x.Expired() == x.Intents());
+}
+
 void OnStart()
 {
    g_tests_run = 0;
@@ -860,5 +1060,9 @@ void OnStart()
    TestIdentity();
    TestRingWrap();
    TestNoLeak();
+   TestTicketUniqueness();        // R2
+   TestDuplicateTicketSafety();   // R3
+   TestUnknownStaysOpen();        // R4
+   TestCounterConservation();     // R5
    GBE_Summary();
 }
