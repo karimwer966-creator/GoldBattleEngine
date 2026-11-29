@@ -10,6 +10,12 @@
 //| Journal: fixed 64-slot ring of the last transactions (diagnostic; |
 //| the oldest is overwritten and the overwrite is counted and mixed  |
 //| into the state fingerprint, so nothing disappears silently).      |
+//|                                                                  |
+//| Active orders are NOT tracked in the journal: they live in        |
+//| CActiveOrderRegistry, which is reserved before the gateway is     |
+//| called, never rotates, and refuses new work when it is full. The  |
+//| journal keeps a mirror of each reservation for diagnostics, and   |
+//| the mirror is simply skipped once the ring has moved on.          |
 //+------------------------------------------------------------------+
 #ifndef GBE_TRADE_EXECUTOR_MQH
 #define GBE_TRADE_EXECUTOR_MQH
@@ -17,6 +23,7 @@
 #include "ExecTypes.mqh"
 #include "Gateway.mqh"
 #include "ExecLedger.mqh"
+#include "ActiveOrderRegistry.mqh"
 
 class CTradeExecutor
 {
@@ -38,6 +45,7 @@ private:
    int         m_last_reason;
    ulong       m_fp;
    CExecLedger m_ledger;        // idempotency protection (not the diagnostic ring)
+   CActiveOrderRegistry m_reg;  // authoritative active orders (own capacity, no rotation)
    long        m_partial;
    long        m_unknown;
    long        m_filled_mock;   // fills produced by an in-memory gateway
@@ -45,7 +53,7 @@ private:
    long        m_deal_applied;  // deals that moved a transaction
    long        m_deal_duplicate; // repeated notifications of a deal already applied
    long        m_deal_refused;  // matched but not applied (capacity full / rejected intent)
-   long        m_deal_unmatched; // deal whose order ticket is not in the journal
+   long        m_deal_unmatched; // deal whose order ticket is held by no reservation
    long        m_deal_no_order; // deal notification without an order ticket
    long        m_deal_no_ticket; // deal applied without a deal ticket (no way to dedup later)
    long        m_deal_no_volume; // deal without a usable volume: not counted as a fill
@@ -92,6 +100,7 @@ private:
       MixU((ulong)m_deal_no_volume);
       MixU((ulong)m_overfilled);
       MixU((ulong)(long)MathRound(m_overfill_volume * 1000000.0));
+      MixU((ulong)m_reg.Count());
       MixU((ulong)m_bars);
    }
 
@@ -116,22 +125,51 @@ private:
       MixBar();
    }
 
-   // The ONE place where a stored transaction changes state after it was
-   // created. It removes the classification the transaction already carried
-   // before adding the new one, and it moves the reason count with it, so a
-   // transaction is never counted in two buckets and the invariant
-   // "sum(reason counts) == bars" survives a late fact.
-   // A completed intent is never demoted: FILLED is final here.
+   // Journal slot that still mirrors this reservation, or -1 when the ring has
+   // already moved on (the reservation keeps working either way).
+   int JournalSlotOf(const ActiveOrder &e) const
+   {
+      if(e.jslot < 0 || e.jslot >= GBE_EXEC_JOURNAL_CAP) return -1;
+      if(m_j[e.jslot].id != e.txn_id) return -1;
+      return e.jslot;
+   }
+
+   // Copies the authoritative registry state into the diagnostic journal slot.
+   // The journal is never the authority: when it has rotated the copy is simply
+   // skipped, and the reservation stays matchable through the registry.
+   void Mirror(const int i)
+   {
+      ActiveOrder e;
+      if(!m_reg.Get(i, e)) return;
+      const int js = JournalSlotOf(e);
+      if(js < 0) return;
+      m_j[js].state          = e.state;
+      m_j[js].reason         = e.reason;
+      m_j[js].ticket         = e.ticket;
+      m_j[js].fill_price     = e.fill_price;
+      m_j[js].retcode        = e.retcode;
+      m_j[js].filled_volume  = e.filled_volume;
+      m_j[js].overfill_volume = e.overfill_volume;
+      m_j[js].deal_n         = e.deal_n;
+      m_j[js].deal_overflow  = e.deal_overflow;
+   }
+
+   // The ONE place where a reserved order changes state. It removes the
+   // classification the reservation already carried before adding the new one,
+   // and it moves the reason count with it, so a reservation is never counted
+   // in two buckets and the invariant "sum(reason counts) == bars" survives a
+   // late fact. A completed reservation is never demoted: FILLED is final.
    // The caller owns MixBar()/m_last, exactly like before.
    bool ApplyState(const int i, const ENUM_GBE_TXN_STATE st, const int reason,
                    const double price, const bool broker_fact)
    {
-      if(i < 0 || i >= m_jn) return false;
-      if(m_j[i].state == st) return false;
-      if(m_j[i].state == GBE_TXN_FILLED) return false;   // a filled intent stays filled
+      ActiveOrder e;
+      if(!m_reg.Get(i, e)) return false;
+      if(e.state == st) return false;
+      if(e.state == GBE_TXN_FILLED) return false;   // a filled order stays filled
 
-      // Leave the state the transaction was counted in, if it was counted.
-      switch(m_j[i].state)
+      // Leave the state the reservation was counted in, if it was counted.
+      switch(e.state)
       {
          case GBE_TXN_PARTIAL:  m_partial--;  break;
          case GBE_TXN_REJECTED: m_rejected--; break;
@@ -139,7 +177,7 @@ private:
          case GBE_TXN_UNKNOWN:  m_unknown--;  break;
          default: break;                     // PENDING/SENT/ACCEPTED/NONE are never counted
       }
-      const int old_reason = m_j[i].reason;
+      const int old_reason = e.reason;
       if(old_reason != reason)
       {
          if(old_reason >= 0 && old_reason < GBE_EXEC_MAX_REASONS && m_reason[old_reason] > 0)
@@ -153,8 +191,8 @@ private:
       {
          case GBE_TXN_FILLED:
             m_filled++;
-            if(broker_fact || m_j[i].gw_kind == GBE_GW_REAL) m_filled_demo++;
-            else                                            m_filled_mock++;
+            if(broker_fact || e.gw_kind == GBE_GW_REAL) m_filled_demo++;
+            else                                        m_filled_mock++;
             break;
          case GBE_TXN_PARTIAL:  m_partial++;  break;
          case GBE_TXN_REJECTED: m_rejected++; break;
@@ -163,9 +201,12 @@ private:
          default: break;
       }
 
-      if(price > 0.0) m_j[i].fill_price = price;
-      m_j[i].state  = st;
-      m_j[i].reason = reason;
+      if(price > 0.0) e.fill_price = price;
+      e.state   = st;
+      e.reason  = reason;
+      e.updated = TimeCurrent();
+      m_reg.Put(i, e);            // single-threaded: the slot cannot vanish here
+      Mirror(i);
       return true;
    }
 
@@ -176,18 +217,20 @@ private:
    void ExpireOld(const long bar, CGBE_Gateway &gw)
    {
       if(m_p.timeout_bars <= 0) return;
-      for(int i = 0; i < m_jn; i++)
+      for(int i = 0; i < m_reg.Capacity(); i++)
       {
-         if(m_j[i].state != GBE_TXN_PENDING && m_j[i].state != GBE_TXN_SENT &&
-            m_j[i].state != GBE_TXN_ACCEPTED) continue;
-         if((bar - m_j[i].bar_index) < (long)m_p.timeout_bars) continue;
+         ActiveOrder e;
+         if(!m_reg.Get(i, e)) continue;
+         if(e.state != GBE_TXN_PENDING && e.state != GBE_TXN_SENT &&
+            e.state != GBE_TXN_ACCEPTED) continue;
+         if((bar - e.bar_index) < (long)m_p.timeout_bars) continue;
 
-         bool cancelled = (m_j[i].ticket == 0);        // nothing was ever placed
+         bool cancelled = (e.ticket == 0);             // nothing was ever placed
          if(!cancelled)
          {
             GatewayAck c;
             c.Reset();
-            cancelled = gw.Cancel(m_j[i].ticket, c);
+            cancelled = gw.Cancel(e.ticket, c);
          }
          if(cancelled) ApplyState(i, GBE_TXN_EXPIRED, GBE_EXEC_R_TIMEOUT, 0.0, false);
          else          ApplyState(i, GBE_TXN_UNKNOWN, GBE_EXEC_R_UNKNOWN_OUTCOME, 0.0, false);
@@ -306,6 +349,7 @@ public:
       m_deal_no_volume = 0;
       m_overfilled = 0;
       m_overfill_volume = 0.0;
+      m_reg.Reset();
       m_ledger.Reset();
       ResetHash();
    }
@@ -316,6 +360,7 @@ public:
       m_bars++;
       const long bar = m_bar_base + (m_bars - 1);
       m_last = -1;
+      m_reg.ReleaseTerminal();     // only reservations that are provably finished
       ExpireOld(bar, gw);
 
       // The intent is a byte-for-byte copy of the approved risk result.
@@ -349,8 +394,25 @@ public:
       if(!(in.volume > 0.0) || !(in.price > 0.0) || !(in.sl_price > 0.0))
                                                         { EndBar(GBE_EXEC_R_BAD_INTENT); return; }
       if(!m_ledger.Allow(in.identity, bar))              { EndBar(GBE_EXEC_R_IDENTITY_REPLAY); return; }
-      if(gw.OpenCount() >= m_p.max_open)                { EndBar(GBE_EXEC_R_MAX_OPEN); return; }
+
+      // MAX_OPEN counts the LARGER of the broker's own view and the registry's
+      // unresolved reservations. The diagnostic journal is never consulted, and
+      // the gateway keeps its own independent check as a second layer.
+      const int reg_open = m_reg.OpenCount();
+      const int gw_open  = gw.OpenCount();
+      const int open_now = (reg_open > gw_open) ? reg_open : gw_open;
+      if(open_now >= m_p.max_open)                      { EndBar(GBE_EXEC_R_MAX_OPEN); return; }
       if(DuplicateFound(in, bar))                       { EndBar(GBE_EXEC_R_DUPLICATE_INTENT); return; }
+      if(m_reg.FindByIdentity(in.identity) >= 0)        { EndBar(GBE_EXEC_R_DUPLICATE_INTENT); return; }
+
+      // Reserve the authority record BEFORE the gateway is called: an order we
+      // could not track must never exist, and a full registry refuses here,
+      // before anything leaves the terminal. Reserve() is the single capacity
+      // gate: it refuses (and counts the refusal) when no slot is free, so the
+      // registry's own full_refusals counter matches what the log reports.
+      const int slot = m_reg.Reserve(in.identity, symbol_hash, gw.Magic(), (int)in.direction,
+                                     in.volume, gw.Kind(), bar, TimeCurrent());
+      if(slot < 0)                                      { EndBar(GBE_EXEC_R_REGISTRY_FULL); return; }
 
       m_intents++;
       GatewayAck ack;
@@ -369,10 +431,15 @@ public:
          if(stf == GBE_TXN_UNKNOWN) { m_unknown++; }
          else                       { m_rejected++; }
          const int why = (stf == GBE_TXN_UNKNOWN) ? GBE_EXEC_R_UNKNOWN_OUTCOME : why0;
+         // A refusal that came with a ticket keeps it only when no other live
+         // reservation owns it: two reservations never share one ticket.
+         const ulong tk = (ack.ticket != 0 && !m_reg.TicketHeld(ack.ticket, slot)) ? ack.ticket : (ulong)0;
          // A refused attempt is remembered too: a gateway that already saw this
          // intent (a preflight refusal included) must never see it again.
          m_ledger.Remember(in.identity, bar);
-         m_last = Store(in, stf, why, ack.ticket, 0.0, bar, gw.Kind());
+         m_last = Store(in, stf, why, tk, 0.0, bar, gw.Kind());
+         m_reg.SetOutcome(slot, tk, stf, why, 0.0, m_last, m_j[m_last].id);
+         Mirror(slot);
          EndBar(why);                                  // counts the reason and mixes the bar
          return;
       }
@@ -383,6 +450,18 @@ public:
       if(ack.code != 0)                    st = GBE_ExecStateFromRetcode((uint)ack.code);
       else if(ack.fill_price > 0.0)        st = GBE_TXN_FILLED;
       if(ack.ok && st == GBE_TXN_REJECTED) st = GBE_TXN_ACCEPTED;
+
+      // An accepted send we cannot identify is NOT a refusal and NOT a fill: it
+      // is an UNKNOWN outcome that is never retried. This covers a missing order
+      // ticket and a ticket another live reservation already owns.
+      ulong tk     = ack.ticket;
+      int   why_ok = GBE_EXEC_R_OK;
+      if(tk == 0 || m_reg.TicketHeld(tk, slot))
+      {
+         tk     = 0;
+         st     = GBE_TXN_UNKNOWN;
+         why_ok = GBE_EXEC_R_UNKNOWN_OUTCOME;
+      }
       if(st == GBE_TXN_FILLED)
       {
          m_filled++;
@@ -392,44 +471,43 @@ public:
       else if(st == GBE_TXN_PARTIAL) m_partial++;
       else if(st == GBE_TXN_UNKNOWN) m_unknown++;
       m_ledger.Remember(in.identity, bar);      // protection survives a ring wrap
-      m_last = Store(in, st, GBE_EXEC_R_OK, ack.ticket, ack.fill_price, bar, gw.Kind());
-      m_last_reason = GBE_EXEC_R_OK;
-      m_reason[GBE_EXEC_R_OK]++;
+      m_last = Store(in, st, why_ok, tk, ack.fill_price, bar, gw.Kind());
+      m_reg.SetOutcome(slot, tk, st, why_ok, ack.fill_price, m_last, m_j[m_last].id);
+      Mirror(slot);
+      m_last_reason = why_ok;
+      m_reason[why_ok]++;
       MixBar();
    }
 
    // Broker answer, routed by the EA's OnTradeTransaction. Pure mapping: no
    // I/O, no retry, no assumption that a timeout means cancelled.
-   // Returns true only when the stored transaction actually changed.
+   // Returns true only when the order actually changed. A ticket nobody reserved
+   // is not ours to touch: no journal record and no reservation is modified.
    bool OnTradeResult(const ulong ticket, const uint retcode, const double price)
    {
       if(ticket == 0) return false;
       if(retcode == 0) return false;          // no answer in this notification: change nothing
-      for(int i = 0; i < m_jn; i++)
-      {
-         if(m_j[i].ticket != ticket) continue;
-         m_j[i].retcode = retcode;
-         const ENUM_GBE_TXN_STATE st = GBE_ExecStateFromRetcode(retcode);
-         if(st == m_j[i].state) return false;                     // same answer twice
-         if(GBE_ExecStateIsFinal(m_j[i].state) &&
-            st != GBE_TXN_FILLED && st != GBE_TXN_PARTIAL) return false;
-         const int why = (st == GBE_TXN_FILLED || st == GBE_TXN_PARTIAL) ? GBE_EXEC_R_OK
-                       : (st == GBE_TXN_UNKNOWN) ? GBE_EXEC_R_UNKNOWN_OUTCOME
-                       : GBE_EXEC_R_GATEWAY_REFUSED;
-         if(!ApplyState(i, st, why, price, false)) return false;
-         m_last = i;
-         m_last_reason = why;
-         MixBar();
-         return true;
-      }
-      return false;
-   }
+      const int i = m_reg.FindByTicket(ticket);
+      if(i < 0) return false;                 // no live reservation for this order
+      ActiveOrder e;
+      if(!m_reg.Get(i, e)) return false;
 
-   bool DealSeen(const int i, const ulong deal_ticket) const
-   {
-      for(int k = 0; k < m_j[i].deal_n; k++)
-         if(m_j[i].deals[k] == deal_ticket) return true;
-      return false;
+      e.retcode = retcode;
+      const ENUM_GBE_TXN_STATE st = GBE_ExecStateFromRetcode(retcode);
+      const bool same = (st == e.state);
+      const bool blocked = GBE_ExecStateIsFinal(e.state) && st != GBE_TXN_FILLED && st != GBE_TXN_PARTIAL;
+      m_reg.Put(i, e);
+      Mirror(i);                              // the retcode itself is a diagnostic fact
+      if(same || blocked) return false;
+
+      const int why = (st == GBE_TXN_FILLED || st == GBE_TXN_PARTIAL) ? GBE_EXEC_R_OK
+                    : (st == GBE_TXN_UNKNOWN) ? GBE_EXEC_R_UNKNOWN_OUTCOME
+                    : GBE_EXEC_R_GATEWAY_REFUSED;
+      if(!ApplyState(i, st, why, price, false)) return false;
+      m_last = JournalSlotOf(e);
+      m_last_reason = why;
+      MixBar();
+      return true;
    }
 
    // A deal that belongs to our order is a fill FACT, not a retcode. The EA calls
@@ -437,91 +515,106 @@ public:
    // retcode 0.
    //
    // ORDER ticket vs DEAL ticket: the ORDER ticket (trans.order) selects the
-   // journal entry; the DEAL ticket (trans.deal) only proves the notification is
-   // new. The deal ticket is checked BEFORE any volume or state is touched.
+   // reservation; the DEAL ticket (trans.deal) only proves the notification is
+   // new. The deal ticket is checked BEFORE any volume or state is touched, and
+   // the store lives in the registry, so a journal rotation cannot lose it.
    //
-   // Volume: the deals are accumulated against intent.volume and the total is
-   // clamped there. Anything the broker reports beyond the intent goes to
+   // Volume: the deals are accumulated against the requested volume and the total
+   // is clamped there. Anything the broker reports beyond it goes to
    // overfill_volume and is counted, never added to filled_volume.
    // A volume <= 0 cannot be accounted for: the deal is refused, not guessed.
-   // A deal for a rejected intent changes nothing.
-   // When the per-intent deal memory is full the deal is refused (never
-   // silently applied) and the transaction is flagged.
+   // A deal for a rejected order changes nothing.
+   // When the per-order deal memory is full the deal is refused (never silently
+   // applied) and the reservation is flagged.
    ENUM_GBE_DEAL_RESULT OnDealFill(const ulong order_ticket, const ulong deal_ticket,
                                    const double price, const double volume)
    {
       if(order_ticket == 0) { m_deal_no_order++; return GBE_DEAL_NONE; }
 
-      for(int i = 0; i < m_jn; i++)
+      const int i = m_reg.FindByTicket(order_ticket);
+      if(i < 0) { m_deal_unmatched++; return GBE_DEAL_NONE; }
+      ActiveOrder e;
+      if(!m_reg.Get(i, e)) { m_deal_unmatched++; return GBE_DEAL_NONE; }
+
+      // 1. duplicate first: a repeated notification never touches volume or state
+      if(m_reg.SeenDeal(i, deal_ticket)) { m_deal_duplicate++; return GBE_DEAL_DUPLICATE; }
+
+      // 2. no room to key the deal: refuse it and flag the reservation
+      if(e.deal_n >= GBE_EXEC_DEAL_CAP)
       {
-         if(m_j[i].ticket != order_ticket) continue;
+         e.deal_overflow = true;
+         e.updated = TimeCurrent();
+         m_reg.Put(i, e);
+         Mirror(i);
+         m_deal_refused++;
+         return GBE_DEAL_REFUSED;
+      }
+      // A missing deal ticket is stored as 0: it still dedups a repeated
+      // notification, and two distinct ticketless deals collapse into one
+      // (an undercount, never an overcount). It is counted so it is visible.
+      if(deal_ticket == 0) m_deal_no_ticket++;
+      e.deals[e.deal_n] = deal_ticket;
+      e.deal_n++;
 
-         // 1. duplicate first: a repeated notification never touches volume or state
-         if(DealSeen(i, deal_ticket)) { m_deal_duplicate++; return GBE_DEAL_DUPLICATE; }
-
-         // 2. no room to key the deal: refuse it and flag the transaction
-         if(m_j[i].deal_n >= GBE_EXEC_DEAL_CAP)
-         {
-            m_j[i].deal_overflow = true;
-            m_deal_refused++;
-            return GBE_DEAL_REFUSED;
-         }
-         // A missing deal ticket is stored as 0: it still dedups a repeated
-         // notification, and two distinct ticketless deals collapse into one
-         // (an undercount, never an overcount). It is counted so it is visible.
-         if(deal_ticket == 0) m_deal_no_ticket++;
-         m_j[i].deals[m_j[i].deal_n] = deal_ticket;
-         m_j[i].deal_n++;
-
-         // 3. a refusal is not undone by a deal notification
-         if(m_j[i].state == GBE_TXN_REJECTED) { m_deal_refused++; return GBE_DEAL_REFUSED; }
-
-         // 4. a volume we cannot read is not a fill
-         if(!(volume > 0.0))
-         {
-            m_deal_no_volume++;
-            if(price > 0.0) m_j[i].fill_price = price;
-            return GBE_DEAL_REFUSED;
-         }
-
-         // 5. accumulate, clamping at the intent volume
-         const double want   = m_j[i].intent.volume;
-         const double before = m_j[i].filled_volume;
-         const double room   = (want > before) ? (want - before) : 0.0;
-         const double take   = (volume < room) ? volume : room;
-         const double excess = volume - take;
-
-         m_deal_applied++;
-         if(take > 0.0)
-         {
-            m_j[i].filled_volume = before + take;
-            if(m_j[i].filled_volume > want) m_j[i].filled_volume = want;   // never above the intent
-         }
-         if(excess > 0.0)
-         {
-            if(m_j[i].overfill_volume <= 0.0) m_overfilled++;              // once per transaction
-            m_j[i].overfill_volume += excess;
-            m_overfill_volume      += excess;
-         }
-
-         const bool full = (want > 0.0) && ((m_j[i].filled_volume + 1e-8) >= want);
-         const ENUM_GBE_TXN_STATE st = full ? GBE_TXN_FILLED : GBE_TXN_PARTIAL;
-
-         if(m_j[i].state == st)                        // same stage, new deal: volume only
-         {
-            if(price > 0.0) m_j[i].fill_price = price;
-         }
-         else if(ApplyState(i, st, GBE_EXEC_R_OK, price, true))   // a deal is a broker fact
-         {
-            m_last_reason = GBE_EXEC_R_OK;
-         }
-         m_last = i;
-         MixBar();
-         return GBE_DEAL_APPLIED;
+      // 3. a refusal is not undone by a deal notification
+      if(e.state == GBE_TXN_REJECTED)
+      {
+         m_reg.Put(i, e);
+         Mirror(i);
+         m_deal_refused++;
+         return GBE_DEAL_REFUSED;
       }
 
-      m_deal_unmatched++;
-      return GBE_DEAL_NONE;
+      // 4. a volume we cannot read is not a fill
+      if(!(volume > 0.0))
+      {
+         if(price > 0.0) e.fill_price = price;
+         e.updated = TimeCurrent();
+         m_reg.Put(i, e);
+         Mirror(i);
+         m_deal_no_volume++;
+         return GBE_DEAL_REFUSED;
+      }
+
+      // 5. accumulate, clamping at the requested volume
+      const double want   = e.volume;
+      const double before = e.filled_volume;
+      const double room   = (want > before) ? (want - before) : 0.0;
+      const double take   = (volume < room) ? volume : room;
+      const double excess = volume - take;
+
+      m_deal_applied++;
+      e.volume_from_deals = true;
+      if(take > 0.0)
+      {
+         e.filled_volume = before + take;
+         if(e.filled_volume > want) e.filled_volume = want;   // never above the request
+      }
+      if(excess > 0.0)
+      {
+         if(e.overfill_volume <= 0.0) m_overfilled++;         // once per reservation
+         e.overfill_volume += excess;
+         m_overfill_volume += excess;
+      }
+
+      const bool full = (want > 0.0) && ((e.filled_volume + 1e-8) >= want);
+      const ENUM_GBE_TXN_STATE st = full ? GBE_TXN_FILLED : GBE_TXN_PARTIAL;
+      const bool changed = (e.state != st);
+
+      if(price > 0.0) e.fill_price = price;
+      e.updated = TimeCurrent();
+      m_reg.Put(i, e);
+      if(!changed)
+      {
+         Mirror(i);                           // same stage: volume and price only
+      }
+      else if(ApplyState(i, st, GBE_EXEC_R_OK, price, true))   // a deal is a broker fact
+      {
+         m_last_reason = GBE_EXEC_R_OK;
+      }
+      m_last = JournalSlotOf(e);
+      MixBar();
+      return GBE_DEAL_APPLIED;
    }
 
    ExecParams Params() const { return m_p; }
@@ -534,6 +627,8 @@ public:
    long  Rejected()  const { return m_rejected; }
    long  Expired()   const { return m_expired; }
    long  Overwritten() const { return m_overwritten; }
+   int   JournalCount() const { return m_jn; }
+   long  LedgerFloorBar() const { return m_ledger.FloorBar(); }
    long  DealApplied()   const { return m_deal_applied; }
    long  DealDuplicate() const { return m_deal_duplicate; }
    long  DealRefused()   const { return m_deal_refused; }
@@ -543,6 +638,27 @@ public:
    long  DealNoVolume()  const { return m_deal_no_volume; }
    long  Overfilled()    const { return m_overfilled; }
    double OverfillVolume() const { return m_overfill_volume; }
+
+   // ---- active order registry (authoritative; the journal is only a mirror) ----
+   int  RegistryCapacity() const { return m_reg.Capacity(); }
+   int  RegistryCount()    const { return m_reg.Count(); }
+   int  RegistryOpen()     const { return m_reg.OpenCount(); }
+   long RegistryReserved() const { return m_reg.Reserved(); }
+   long RegistryReleased() const { return m_reg.Released(); }
+   long RegistryFullRefusals() const { return m_reg.Full(); }
+   long RegistryDuplicates()   const { return m_reg.Duplicate(); }
+   long RegistryPeak()     const { return m_reg.Peak(); }
+   int  RegistrySlotOfTicket(const ulong ticket) const { return m_reg.FindByTicket(ticket); }
+   int  RegistrySlotOfIdentity(const ulong identity) const { return m_reg.FindByIdentity(identity); }
+   bool RegistryAt(const int slot, ActiveOrder &out) const { return m_reg.Get(slot, out); }
+   bool RegistryEntry(const ulong ticket, ActiveOrder &out) const
+   {
+      const int i = m_reg.FindByTicket(ticket);
+      return (i >= 0) ? m_reg.Get(i, out) : false;
+   }
+   bool RegistryReleasable(const int slot) const { return m_reg.Releasable(slot); }
+   int  RegistryReleaseTerminal() { return m_reg.ReleaseTerminal(); }
+
    int   LastReason() const { return m_last_reason; }
    bool  HasLast()    const { return m_last >= 0; }
    long  ReasonCount(const int r) const
