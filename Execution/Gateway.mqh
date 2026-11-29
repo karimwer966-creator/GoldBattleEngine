@@ -49,6 +49,9 @@ public:
    virtual int    OpenCount() const { return 0; }
    virtual int    Kind()      const { return GBE_GW_NONE; }
    virtual string Name()      const { return "none"; }
+   // Magic the gateway stamps on its orders (0 = it has none). The active order
+   // registry records it; it never decides anything by itself.
+   virtual ulong  Magic()     const { return 0; }
 };
 
 // In-memory gateway. No terminal, no file, no clock: tickets are 1,2,3...
