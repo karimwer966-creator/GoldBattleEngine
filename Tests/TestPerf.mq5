@@ -119,7 +119,16 @@ void OnStart()
 
    CHECK(risk.Bars() == (long)(2 * PERF_BARS));
    CHECK(ex.Bars() == PERF_BARS);
+   // One fill per bar is expected and still holds: the dry-run gateway fills at
+   // submit time, the test cancels that ticket at the gateway, and the registry
+   // releases the reconciled fill on the next bar's release sweep - so nothing
+   // accumulates and MAX_OPEN never blocks. This checks the whole path, registry
+   // included, at 50 000 bars, not the gateway alone.
    CHECK(ex.Filled() == PERF_BARS);
+   CHECK(ex.RegistryFullRefusals() == 0);        // the registry never ran out
+   CHECK(ex.RegistryReleased() >= (long)(PERF_BARS - 2));
+   CHECK(ex.RegistryCount() <= 1);               // no leak over 50 000 bars
+   CHECK(ex.RegistryPeak() <= 2);
 
    PrintFormat("[PERF] risk only:  %d bars | %.3f us/bar | %.0f bars/s",
                PERF_BARS, (double)risk_us / (double)PERF_BARS,

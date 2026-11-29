@@ -13,12 +13,12 @@
 #include "../Intelligence/BattleCommon.mqh"
 #include "../Risk/RiskTypes.mqh"    // RiskResult is the only input (struct only, no engine)
 
-#define GBE_EXEC_LOGIC_VERSION 4
+#define GBE_EXEC_LOGIC_VERSION 5
 #define GBE_EXEC_MAX_EVIDENCE  8
 #define GBE_EXEC_JOURNAL_CAP   64     // fixed journal capacity (diagnostic ring)
 #define GBE_EXEC_LEDGER_CAP    128    // fixed idempotency ledger (protection, not diagnostic)
-#define GBE_EXEC_MAX_REASONS   20
-#define GBE_EXEC_DEAL_CAP      16     // deal tickets remembered per intent (duplicate protection)
+#define GBE_EXEC_MAX_REASONS   21     // must stay above the highest GBE_EXEC_R_* value
+#define GBE_EXEC_DEAL_CAP      16     // deal tickets remembered per intent (owned by the registry)
 
 // Append-only: printed in the log and asserted in tests.
 enum ENUM_GBE_TXN_STATE
@@ -64,7 +64,8 @@ enum ENUM_GBE_EXEC_REASON
    GBE_EXEC_R_SYMBOL_TRADE_DISABLED   = 16,
    GBE_EXEC_R_UNKNOWN_OUTCOME         = 17,   // never retried
    GBE_EXEC_R_IDENTITY_REPLAY         = 18,   // bar/identity already processed (restart guard)
-   GBE_EXEC_R_PREFLIGHT_FAILED        = 19    // platform refused the order before sending (price/stops/volume/margin)
+   GBE_EXEC_R_PREFLIGHT_FAILED        = 19,   // platform refused the order before sending (price/stops/volume/margin)
+   GBE_EXEC_R_REGISTRY_FULL           = 20    // no authority order slot left: refused BEFORE the gateway was called
 };
 
 // Where one deal notification went. The EA counts a notification as "applied"
@@ -151,7 +152,8 @@ struct Transaction
    int                gw_kind;       // ENUM_GBE_GATEWAY_KIND: mock vs demo-broker fills
    double             filled_volume; // cumulative volume reported by deals, never above intent.volume
    double             overfill_volume; // volume the broker reported BEYOND the intent (never added to filled_volume)
-   ulong              deals[GBE_EXEC_DEAL_CAP]; // deal tickets already applied to this intent
+   // Mirror of the authoritative CActiveOrderRegistry entry (the deal-ticket
+   // store itself lives there, so there is exactly one owner).
    int                deal_n;        // remembered deal tickets (<= GBE_EXEC_DEAL_CAP)
    bool               deal_overflow; // a deal could not be keyed: it was refused, not applied
 
@@ -170,7 +172,6 @@ struct Transaction
       gw_kind = GBE_GW_NONE;
       filled_volume = 0.0;
       overfill_volume = 0.0;
-      ArrayInitialize(deals, 0);
       deal_n = 0;
       deal_overflow = false;
    }

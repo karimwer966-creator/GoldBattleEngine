@@ -26,17 +26,22 @@ MQL5/Experts/GoldBattleEngine/
 ## 2. الترجمة (F7) — بهذا الترتيب
 
 ```
-1  Tests/TestRisk.mq5
-2  Tests/TestExec.mq5
-3  Tests/TestRecon.mq5
-4  Tests/TestIntegration.mq5
-5  Tests/TestPerf.mq5
-6  Tests/TestStory.mq5
-7  Tests/TestDecision.mq5
-8  GoldBattleEngine.mq5
+1  Tests/TestRegistry.mq5      ← جديد في v1.20.3 (D5)
+2  Tests/TestRisk.mq5
+3  Tests/TestExec.mq5
+4  Tests/TestRecon.mq5
+5  Tests/TestIntegration.mq5
+6  Tests/TestPerf.mq5
+7  Tests/TestStory.mq5
+8  Tests/TestDecision.mq5
+9  GoldBattleEngine.mq5
 ```
 صفر أخطاء وصفر تحذيرات. **لا تُترجم الاختبارات القديمة** (TestControl/TestLevels/TestPhase2/...) لأن
 ترويساتها لم تتغيّر.
+
+ملاحظة v1.20.3: `TestRegistry` لا بدّ منه أولاً لأنه الوحيد الذي يلمس مسار الحالة الجديد في
+`CTradeExecutor` (السجل + اليومية كنسخة). وإن ظهر خطأ ترجمة في `TradeExecutor.mqh` فسيظهر في
+كل البرامج التي تشمله، لا في الاختبار وحده.
 
 ## 3. التحضير على المنصّة
 
@@ -111,3 +116,53 @@ GoldBattleEngine v1.20 (phase 6) ...                      ← البانر
 8. **معرّف magic** `20261128` في الملف هو قيمة اختبار؛ غيّرها إن كان لديك إكسبيرت آخر.
 9. **قيم الحجم/الوقف/الهدف في الملف هي قيم اختبار سباكة**، لا استراتيجية ولا حدود مخاطرة معتمدة؛
    استبدلها بقراراتك قبل أي تشغيل تريد قياس نتائجه.
+
+## 8. مستوى كل اختبار (unit / integration / tester / broker)
+
+هذا التصنيف مقروء من الترويسات: الاختبار الذي لا يذكر `_Symbol` ولا `CopyRates` ولا
+`SymbolInfo*/AccountInfo*` لا يحتاج طرفية ولا حساباً.
+
+| الاختبار | المستوى | يحتاج طرفية/حساباً؟ | ماذا يُثبت |
+|---|---|---|---|
+| `TestStructures` | unit | لا | الحلقات والنوافذ والطوابير |
+| `TestFingerprint` | unit | لا | بصمات التكوين وثباتها |
+| `TestPhase2` | unit | لا | المحرّك الأساسي (ATR/مستويات/معارك) على بيانات مُدخلة |
+| `TestPhase3` | unit | لا | القصة/التحكّم على أحداث مُدخلة |
+| `TestStory` | unit | لا | دورة حياة القصة وأصناف النهاية كأعداد |
+| `TestControl` | unit | لا | الدرجة والهستيريسيس والانقلاب |
+| `TestDecision` | unit | لا | `BUY/SELL/WATCH/NO_SIGNAL` وبوابات الرفض |
+| `TestRisk` | unit | لا | الحجم والتقريب والحدود ورفض المواصفات |
+| `TestExec` | unit | لا | بوابات التنفيذ والبوابات الوهمية |
+| `TestRecon` | unit | لا | محاسبة الصفقات (تكرار/جزئي/فائض/متأخر/غريب) |
+| `TestRegistry` | unit | لا | D5: الحجز قبل الإرسال، الإفراج، الامتلاء، الاستقلال عن اليومية |
+| `TestIntegration` | integration (in-process) | لا | المسار الكامل قرار←مخاطرة←تنفيذ ببوابات وهمية |
+| `TestPerf` | perf | لا | زمن مسار الشمعة (50000 شمعة) + عدم تسرّب السجل |
+| `TestPerformance` | perf | لا | مجسّات الأداء نفسها |
+| `TestLevels` | **tester/terminal** | **نعم** (`_Symbol` + `CDataManager`) | مزامنة المستويات على تاريخ حقيقي |
+| `TestRejection` | unit | لا | رفض البيانات/السياقات غير الصالحة |
+
+**لا شيء في هذا الجدول يُثبت سلوك وسيط حقيقي** — لا يوجد اختبار broker-level في المستودع،
+وذلك مقصود: أي سلوك فعلي لـ`trans.order`/`trans.deal`/`res.order` لا يُثبت إلا بحساب تجريبي.
+
+## 9. فحص D5 بعد الترجمة (5 دقائق)
+
+1. شغّل `TestRegistry`: يجب أن تظهر 14 مجموعة بلا فشل، ومنها سطر القياس
+   `[BENCH]` للحجز/البحث. إن ظهر `FAIL` في «الحجز مرئي من داخل Send» فالمشكلة في ترتيب
+   `Reserve()` قبل `gw.Send()` في `CTradeExecutor::OnBar`.
+2. شغّل `TestExec` ثم `TestRecon`: أي فشل في عدّاد دلو (filled/partial/unknown) يعني أن
+   `ApplyState` لم ينقل العدّ من الدلو القديم.
+3. شغّل `TestPerf`: يجب أن يبقى `filled == 50000` وأن يظهر `RegistryCount() <= 1` بعد الحلقة.
+4. في تشغيل حي (Demo) يجب أن يظهر في البداية:
+   `[SAFETY] account mode=DEMO … REAL account: BLOCKED … recovery after restart: RECOVERY_NOT_SUPPORTED`
+   ثم `[REGISTRY] capacity=128 slots …`، وفي الملخّص سطر `[REGISTRY] capacity=… open=… full_refusals=… peak=…`
+   وسطر `[DEAL]` لكل صفقة تخصّ الإكسبيرت.
+5. **فخّ التيستر:** سجّل دائماً «started with inputs» وسطر `Model`، ولا تعتبر نتيجة التيستر
+   اختباراً حقيقياً ولا ربحية. أي تشغيل قديم بلا سطر Model (مثل «1 minutes OHLC») لا يُقارن به.
+
+## 10. ما لا يجوز فعله
+
+- لا تُرسل إلى حساب حقيقي. لا يوجد مُدخل يسمح بذلك، ولا تُضف واحداً.
+- لا تُشغّل `InpExecMode=AUTO` مع `InpExecReleaseLock=true` و`InpExecAllowRealSend=true`
+  إلا على Demo بعد قراءة `[SAFETY]`.
+- لا تحذف سطر لوج موجوداً ولا تغيّر نصّه (تُضاف سطور جديدة بعده فقط).
+- لا تُرقّي `.ex5` ولا ترفعه مع الفرع.

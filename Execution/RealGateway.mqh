@@ -110,7 +110,7 @@ public:
    bool   Locked()          const { return !m_release_lock; }
    bool   Allowed()         const { return m_allow_real; }
    bool   DemoOnly()        const { return m_demo_only; }
-   ulong  Magic()           const { return m_magic; }
+   virtual ulong Magic()    const { return m_magic; }
    int    Deviation()       const { return m_deviation_pts; }
 
    // This gateway only sends market deals, so there is no pending order to
