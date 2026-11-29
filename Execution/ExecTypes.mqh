@@ -13,11 +13,12 @@
 #include "../Intelligence/BattleCommon.mqh"
 #include "../Risk/RiskTypes.mqh"    // RiskResult is the only input (struct only, no engine)
 
-#define GBE_EXEC_LOGIC_VERSION 3
+#define GBE_EXEC_LOGIC_VERSION 4
 #define GBE_EXEC_MAX_EVIDENCE  8
 #define GBE_EXEC_JOURNAL_CAP   64     // fixed journal capacity (diagnostic ring)
 #define GBE_EXEC_LEDGER_CAP    128    // fixed idempotency ledger (protection, not diagnostic)
 #define GBE_EXEC_MAX_REASONS   20
+#define GBE_EXEC_DEAL_CAP      16     // deal tickets remembered per intent (duplicate protection)
 
 // Append-only: printed in the log and asserted in tests.
 enum ENUM_GBE_TXN_STATE
@@ -64,6 +65,17 @@ enum ENUM_GBE_EXEC_REASON
    GBE_EXEC_R_UNKNOWN_OUTCOME         = 17,   // never retried
    GBE_EXEC_R_IDENTITY_REPLAY         = 18,   // bar/identity already processed (restart guard)
    GBE_EXEC_R_PREFLIGHT_FAILED        = 19    // platform refused the order before sending (price/stops/volume/margin)
+};
+
+// Where one deal notification went. The EA counts a notification as "applied"
+// only for GBE_DEAL_APPLIED, so a foreign or repeated deal cannot inflate it.
+// Append-only.
+enum ENUM_GBE_DEAL_RESULT
+{
+   GBE_DEAL_NONE      = 0,   // no journal transaction carries this order ticket
+   GBE_DEAL_DUPLICATE = 1,   // this deal ticket was already applied: nothing changed
+   GBE_DEAL_APPLIED   = 2,   // the deal moved volume, excess volume or the state
+   GBE_DEAL_REFUSED   = 3    // matched, but nothing was applied (see the deal counters)
 };
 
 // What we ask a gateway for. No magic number, no order type, no slippage:
@@ -137,7 +149,11 @@ struct Transaction
    datetime           bar_time;
    long               bar_index;
    int                gw_kind;       // ENUM_GBE_GATEWAY_KIND: mock vs demo-broker fills
-   double             filled_volume; // cumulative volume reported by deals
+   double             filled_volume; // cumulative volume reported by deals, never above intent.volume
+   double             overfill_volume; // volume the broker reported BEYOND the intent (never added to filled_volume)
+   ulong              deals[GBE_EXEC_DEAL_CAP]; // deal tickets already applied to this intent
+   int                deal_n;        // remembered deal tickets (<= GBE_EXEC_DEAL_CAP)
+   bool               deal_overflow; // a deal could not be keyed: it was refused, not applied
 
    void Reset()
    {
@@ -153,6 +169,10 @@ struct Transaction
       bar_index = -1;
       gw_kind = GBE_GW_NONE;
       filled_volume = 0.0;
+      overfill_volume = 0.0;
+      ArrayInitialize(deals, 0);
+      deal_n = 0;
+      deal_overflow = false;
    }
 };
 

@@ -501,7 +501,7 @@ void TestDealsAndEmptyAnswers()
    const ulong tk = t.ticket;
 
    // An ORDER_UPDATE style notification without a retcode is not an answer.
-   x.OnTradeResult(tk, 0, 0.0);
+   CHECK(!x.OnTradeResult(tk, 0, 0.0));
    CHECK(x.JournalAt(0, t));
    CHECK(t.state == GBE_TXN_ACCEPTED);
    CHECK(x.Rejected() == 0);
@@ -509,7 +509,7 @@ void TestDealsAndEmptyAnswers()
    CHECK(x.Filled() == 0);
 
    // The deal arrives: that IS the fill, even with no retcode at all.
-   x.OnDealFill(tk, 2000.25, 0.10);
+   CHECK(x.OnDealFill(tk, (ulong)5001, 2000.25, 0.10) == GBE_DEAL_APPLIED);
    CHECK(x.JournalAt(0, t));
    CHECK(t.state == GBE_TXN_FILLED);
    CHECK_NEAR(t.fill_price, 2000.25, 1e-9);
@@ -517,12 +517,12 @@ void TestDealsAndEmptyAnswers()
    CHECK(x.FilledDemo() == 1);
    CHECK(x.FilledMock() == 0);
 
-   // The same deal twice is still one fill.
-   x.OnDealFill(tk, 2000.25, 0.10);
+   // The same deal twice is still one fill: the deal ticket is the key.
+   CHECK(x.OnDealFill(tk, (ulong)5001, 2000.25, 0.10) == GBE_DEAL_DUPLICATE);
    CHECK(x.Filled() == 1);
 
    // A deal for a ticket we never opened is ignored.
-   x.OnDealFill((ulong)999999, 1.0, 1.0);
+   CHECK(x.OnDealFill((ulong)999999, (ulong)5002, 1.0, 1.0) == GBE_DEAL_NONE);
    CHECK(x.Filled() == 1);
 
    // A smaller deal is a partial fill, and a later refusal cannot undo it.
@@ -530,24 +530,318 @@ void TestDealsAndEmptyAnswers()
    Transaction t1;
    CHECK(x.JournalAt(0, t1));
    const ulong tk1 = t1.ticket;
-   x.OnDealFill(tk1, 2010.5, 0.04);          // the intent was 0.10
+   CHECK(x.OnDealFill(tk1, (ulong)5003, 2010.5, 0.04) == GBE_DEAL_APPLIED);   // the intent was 0.10
    CHECK(x.JournalAt(0, t1));
    CHECK(t1.state == GBE_TXN_PARTIAL);
+   CHECK_NEAR(t1.filled_volume, 0.04, 1e-12);
    CHECK(x.Partial() == 1);
    x.OnTradeResult(tk1, TRADE_RETCODE_REJECT, 0.0);
    CHECK(x.JournalAt(0, t1));
    CHECK(t1.state == GBE_TXN_PARTIAL);
 
    // The rest of the deal arrives: the intent is complete, counted once.
-   x.OnDealFill(tk1, 2010.6, 0.06);          // 0.04 + 0.06 = 0.10
+   CHECK(x.OnDealFill(tk1, (ulong)5004, 2010.6, 0.06) == GBE_DEAL_APPLIED);   // 0.04 + 0.06 = 0.10
    CHECK(x.JournalAt(0, t1));
    CHECK(t1.state == GBE_TXN_FILLED);
+   CHECK_NEAR(t1.filled_volume, 0.10, 1e-12);
    CHECK(x.Partial() == 0);
    CHECK(x.Filled() == 2);
 
    // A duplicate of the last deal changes nothing.
-   x.OnDealFill(tk1, 2010.6, 0.06);
+   CHECK(x.OnDealFill(tk1, (ulong)5004, 2010.6, 0.06) == GBE_DEAL_DUPLICATE);
    CHECK(x.Filled() == 2);
+}
+
+// ---------------- 12. deal accounting: key, volume, late facts --------------
+// A stub that issues distinct order tickets and never confirms a cancel, so a
+// transaction can be driven into a real UNKNOWN outcome without a broker.
+class CSeqStub : public CGBE_Gateway
+{
+private:
+   ulong m_next;
+   uint  m_code;
+   bool  m_ok;
+
+public:
+   CSeqStub() { m_next = 1000; m_code = 0; m_ok = true; }
+   void Config(const uint code, const bool ok) { m_code = code; m_ok = ok; }
+
+   virtual int    Kind() const { return GBE_GW_DRYRUN; }
+   virtual string Name() const { return "seqstub"; }
+
+   virtual bool Send(const OrderIntent &in, GatewayAck &ack)
+   {
+      ack.Reset();
+      ack.code = (int)m_code;
+      ack.ok   = m_ok;
+      if(!m_ok) { ack.reason = GBE_EXEC_R_GATEWAY_REFUSED; return false; }
+      ack.ticket = m_next++;
+      return true;
+   }
+};
+
+long ReasonSum(CTradeExecutor &x)
+{
+   long s = 0;
+   for(int r = 0; r < GBE_EXEC_MAX_REASONS; r++) s += x.ReasonCount(r);
+   return s;
+}
+
+void TestDealAccounting()
+{
+   Print("-- Recon: deals are keyed, clamped and reconciled exactly once");
+
+   // ---- duplicate partial / distinct partials ----------------------------
+   ExecParams p;
+   MkParamsC(p);
+   CDryRunGateway gw;
+   gw.SetFillEnabled(false);
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+   x.OnBar(MkApproved(TC0), gw, 1);
+   Transaction t;
+   CHECK(x.JournalAt(0, t));
+   const ulong tk = t.ticket;
+   CHECK(t.state == GBE_TXN_ACCEPTED);
+
+   CHECK(x.OnDealFill(tk, (ulong)6001, 2000.50, 0.04) == GBE_DEAL_APPLIED);
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_PARTIAL);
+   CHECK_NEAR(t.filled_volume, 0.04, 1e-12);
+   CHECK(x.Partial() == 1);
+
+   // The same partial notification again is a duplicate, not more volume.
+   CHECK(x.OnDealFill(tk, (ulong)6001, 2000.50, 0.04) == GBE_DEAL_DUPLICATE);
+   CHECK(x.JournalAt(0, t));
+   CHECK_NEAR(t.filled_volume, 0.04, 1e-12);
+   CHECK(t.state == GBE_TXN_PARTIAL);
+   CHECK(x.Partial() == 1 && x.Filled() == 0);
+   CHECK(x.DealDuplicate() == 1);
+
+   // Two DISTINCT partial fills accumulate: 0.04 + 0.03 + 0.03 = 0.10.
+   CHECK(x.OnDealFill(tk, (ulong)6002, 2000.52, 0.03) == GBE_DEAL_APPLIED);
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_PARTIAL);
+   CHECK_NEAR(t.filled_volume, 0.07, 1e-12);
+   CHECK(x.OnDealFill(tk, (ulong)6003, 2000.54, 0.03) == GBE_DEAL_APPLIED);
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_FILLED);
+   CHECK_NEAR(t.filled_volume, 0.10, 1e-12);
+   CHECK(x.Partial() == 0 && x.Filled() == 1);
+   CHECK(x.DealApplied() == 3);
+   CHECK(ReasonSum(x) == x.Bars());
+
+   // ---- overfill: the excess is recorded, never added to filled_volume ---
+   CTradeExecutor y;
+   CHECK(y.Init(p));
+   CDryRunGateway gw2;
+   gw2.SetFillEnabled(false);
+   y.OnBar(MkApproved(TC0, 2005.0), gw2, 1);
+   Transaction u;
+   CHECK(y.JournalAt(0, u));
+   const ulong tk2 = u.ticket;
+   CHECK(y.OnDealFill(tk2, (ulong)6101, 2005.0, 0.06) == GBE_DEAL_APPLIED);
+   CHECK(y.JournalAt(0, u));
+   CHECK(u.state == GBE_TXN_PARTIAL);
+   CHECK_NEAR(u.filled_volume, 0.06, 1e-12);
+
+   // The broker reports 0.06 again on a NEW deal ticket: 0.04 fills, 0.02 is excess.
+   CHECK(y.OnDealFill(tk2, (ulong)6102, 2005.1, 0.06) == GBE_DEAL_APPLIED);
+   CHECK(y.JournalAt(0, u));
+   CHECK(u.state == GBE_TXN_FILLED);
+   CHECK_NEAR(u.filled_volume, 0.10, 1e-12);        // clamped, never 0.12
+   CHECK_NEAR(u.overfill_volume, 0.02, 1e-12);      // recorded apart
+   CHECK(y.Partial() == 0 && y.Filled() == 1);
+   CHECK(y.Overfilled() == 1);
+   CHECK_NEAR(y.OverfillVolume(), 0.02, 1e-12);
+
+   // Duplicate after FILLED: nothing moves.
+   CHECK(y.OnDealFill(tk2, (ulong)6102, 2005.1, 0.06) == GBE_DEAL_DUPLICATE);
+   CHECK(y.JournalAt(0, u));
+   CHECK_NEAR(u.filled_volume, 0.10, 1e-12);
+   CHECK_NEAR(u.overfill_volume, 0.02, 1e-12);
+   CHECK(y.Filled() == 1 && y.Overfilled() == 1);
+
+   // A NEW deal after FILLED is still excess, and the transaction is not re-counted.
+   CHECK(y.OnDealFill(tk2, (ulong)6103, 2005.2, 0.05) == GBE_DEAL_APPLIED);
+   CHECK(y.JournalAt(0, u));
+   CHECK(u.state == GBE_TXN_FILLED);
+   CHECK_NEAR(u.filled_volume, 0.10, 1e-12);
+   CHECK_NEAR(u.overfill_volume, 0.07, 1e-12);
+   CHECK(y.Filled() == 1);
+   CHECK(y.Overfilled() == 1);                      // one transaction, counted once
+
+   // ---- exit deals and foreign deals change nothing ----------------------
+   const long filled_before = y.Filled();
+   CHECK(y.OnDealFill((ulong)999999, (ulong)6200, 2001.0, 0.10) == GBE_DEAL_NONE);   // unrelated
+   CHECK(y.OnDealFill((ulong)0, (ulong)6201, 2001.0, 0.10) == GBE_DEAL_NONE);               // no order ticket
+   CHECK(y.Filled() == filled_before);
+   CHECK(y.JournalAt(0, u));
+   CHECK(u.state == GBE_TXN_FILLED);
+   CHECK_NEAR(u.filled_volume, 0.10, 1e-12);
+   CHECK(y.DealUnmatched() == 1);
+   CHECK(y.DealNoOrder() == 1);
+
+   // An exit order is a DIFFERENT order ticket: it can never fill our entry.
+   CTradeExecutor z;
+   CHECK(z.Init(p));
+   CDryRunGateway gw3;
+   gw3.SetFillEnabled(false);
+   z.OnBar(MkApproved(TC0, 2006.0), gw3, 1);
+   Transaction v;
+   CHECK(z.JournalAt(0, v));
+   const ulong tk3 = v.ticket;
+   CHECK(z.OnDealFill(tk3 + 1000, (ulong)6300, 2006.0, 0.10) == GBE_DEAL_NONE);      // the exit deal
+   CHECK(z.JournalAt(0, v));
+   CHECK(v.state == GBE_TXN_ACCEPTED);
+   CHECK(z.Filled() == 0 && z.Partial() == 0);
+   CHECK(z.DealUnmatched() == 1);
+
+   // ---- a deal without a usable volume is not a fill ---------------------
+   CHECK(z.OnDealFill(tk3, (ulong)6301, 2006.0, 0.0) == GBE_DEAL_REFUSED);
+   CHECK(z.JournalAt(0, v));
+   CHECK(v.state == GBE_TXN_ACCEPTED);              // unchanged: fail closed
+   CHECK(z.Filled() == 0 && z.Partial() == 0);
+   CHECK(z.DealNoVolume() == 1);
+   CHECK(z.OnDealFill(tk3, (ulong)6301, 2006.0, 0.0) == GBE_DEAL_DUPLICATE);
+   CHECK(z.DealNoVolume() == 1);
+
+   // ---- a late deal after a timeout is reconciled exactly once -----------
+   ExecParams pt;
+   MkParamsC(pt, 8, 2, 0);                          // timeout = 2 bars
+   CTradeExecutor w;
+   CHECK(w.Init(pt));
+   CSeqStub seq;                                    // distinct tickets, cancel never confirmed
+   w.OnBar(MkApproved(TC0, 2010.0), seq, 1);         // bar 0: ticket 1000
+   w.OnBar(MkApproved(TC0 + 300, 2011.0), seq, 1);   // bar 1: ticket 1001
+   w.OnBar(MkApproved(TC0 + 600, 2012.0), seq, 1);   // bar 2: bar 0 ages out
+   CHECK(w.Unknown() == 1);
+   CHECK(w.Expired() == 0);
+   Transaction late;
+   CHECK(w.JournalAt(2, late));
+   CHECK(late.state == GBE_TXN_UNKNOWN);
+   CHECK(late.reason == GBE_EXEC_R_UNKNOWN_OUTCOME);
+   const ulong tk_late = late.ticket;
+   CHECK(tk_late == 1000);
+   CHECK(w.ReasonCount(GBE_EXEC_R_UNKNOWN_OUTCOME) == 1);
+
+   // The deal that was lost arrives: one fill, one bucket, no double count.
+   CHECK(w.OnDealFill(tk_late, (ulong)7001, 2010.5, 0.10) == GBE_DEAL_APPLIED);
+   CHECK(w.JournalAt(2, late));
+   CHECK(late.state == GBE_TXN_FILLED);
+   CHECK(late.reason == GBE_EXEC_R_OK);
+   CHECK(w.Unknown() == 0);
+   CHECK(w.Filled() == 1);
+   CHECK(w.FilledDemo() == 1);
+   CHECK(w.ReasonCount(GBE_EXEC_R_UNKNOWN_OUTCOME) == 0);
+   CHECK(w.ReasonCount(GBE_EXEC_R_OK) == 3);        // the bar moved, it was not added
+   CHECK(ReasonSum(w) == w.Bars());
+
+   // The same deal again is a duplicate: still one fill.
+   CHECK(w.OnDealFill(tk_late, (ulong)7001, 2010.5, 0.10) == GBE_DEAL_DUPLICATE);
+   CHECK(w.Unknown() == 0 && w.Filled() == 1);
+
+   // A late PARTIAL after UNKNOWN moves the bar into the partial bucket.
+   CTradeExecutor q;
+   CHECK(q.Init(pt));
+   CSeqStub seq2;
+   q.OnBar(MkApproved(TC0, 2020.0), seq2, 1);
+   q.OnBar(MkApproved(TC0 + 300, 2021.0), seq2, 1);
+   q.OnBar(MkApproved(TC0 + 600, 2022.0), seq2, 1);
+   CHECK(q.Unknown() == 1);
+   Transaction q0;
+   CHECK(q.JournalAt(2, q0));
+   CHECK(q0.state == GBE_TXN_UNKNOWN);
+   CHECK(q.OnDealFill(q0.ticket, (ulong)7101, 2020.5, 0.04) == GBE_DEAL_APPLIED);
+   CHECK(q.JournalAt(2, q0));
+   CHECK(q0.state == GBE_TXN_PARTIAL);
+   CHECK(q.Unknown() == 0);
+   CHECK(q.Partial() == 1);
+   CHECK(q.ReasonCount(GBE_EXEC_R_UNKNOWN_OUTCOME) == 0);
+   CHECK(ReasonSum(q) == q.Bars());
+
+   // The remainder completes it: PARTIAL -> FILLED moves both buckets.
+   CHECK(q.OnDealFill(q0.ticket, (ulong)7102, 2020.6, 0.06) == GBE_DEAL_APPLIED);
+   CHECK(q.JournalAt(2, q0));
+   CHECK(q0.state == GBE_TXN_FILLED);
+   CHECK(q.Partial() == 0);
+   CHECK(q.Filled() == 1);
+   CHECK(ReasonSum(q) == q.Bars());
+
+   // ---- the deal memory is bounded: a full cache refuses, never guesses ---
+   ExecParams pc;
+   MkParamsC(pc);
+   CTradeExecutor c;
+   CHECK(c.Init(pc));
+   CDryRunGateway gc;
+   gc.SetFillEnabled(false);
+   c.OnBar(MkApproved(TC0, 2030.0), gc, 1);
+   Transaction tc;
+   CHECK(c.JournalAt(0, tc));
+   const ulong tk_cap = tc.ticket;
+   for(int i = 0; i < GBE_EXEC_DEAL_CAP; i++)
+      CHECK(c.OnDealFill(tk_cap, (ulong)(8000 + i), 2030.0, 0.004) == GBE_DEAL_APPLIED);
+   CHECK(c.JournalAt(0, tc));
+   CHECK(tc.state == GBE_TXN_PARTIAL);
+   CHECK(tc.deal_n == GBE_EXEC_DEAL_CAP);
+   CHECK(!tc.deal_overflow);
+   CHECK_NEAR(tc.filled_volume, 0.064, 1e-9);
+   CHECK(c.Partial() == 1);
+
+   // One more DISTINCT deal cannot be keyed: refused, volume frozen, intent flagged.
+   CHECK(c.OnDealFill(tk_cap, (ulong)8999, 2030.0, 0.004) == GBE_DEAL_REFUSED);
+   CHECK(c.JournalAt(0, tc));
+   CHECK(tc.deal_overflow);
+   CHECK_NEAR(tc.filled_volume, 0.064, 1e-9);
+   CHECK(c.DealRefused() == 1);
+   CHECK(c.Partial() == 1);
+
+   // A repeat of a deal we already hold is still a duplicate, not a refusal.
+   CHECK(c.OnDealFill(tk_cap, (ulong)(8000 + GBE_EXEC_DEAL_CAP - 1), 2030.0, 0.004) == GBE_DEAL_DUPLICATE);
+   CHECK(c.JournalAt(0, tc));
+   CHECK_NEAR(tc.filled_volume, 0.064, 1e-9);
+   CHECK(c.DealDuplicate() == 1);
+   CHECK(c.DealRefused() == 1);
+
+   // ---- a refusal is final: a deal does not revive a rejected intent -----
+   CAckStub bad;
+   bad.Config(TRADE_RETCODE_REJECT, false, 0.0);
+   CTradeExecutor r;
+   CHECK(r.Init(p));
+   r.OnBar(MkApproved(TC0, 2040.0), bad, 1);
+   Transaction tr;
+   CHECK(r.JournalAt(0, tr));
+   CHECK(tr.state == GBE_TXN_REJECTED);
+   CHECK(tr.ticket == 4242);
+   CHECK(r.OnDealFill(tr.ticket, (ulong)8100, 2040.0, 0.10) == GBE_DEAL_REFUSED);
+   CHECK(r.JournalAt(0, tr));
+   CHECK(tr.state == GBE_TXN_REJECTED);
+   CHECK(r.Rejected() == 1 && r.Filled() == 0);
+   CHECK(ReasonSum(r) == r.Bars());
+
+   // ---- an intent filled by a retcode, then confirmed by a deal ----------
+   ExecParams pa;
+   MkParamsC(pa);
+   CAckStub done;
+   done.Config(TRADE_RETCODE_DONE, true, 2000.0);
+   CTradeExecutor a;
+   CHECK(a.Init(pa));
+   a.OnBar(MkApproved(TC0, 2000.0), done, 1);
+   Transaction ta;
+   CHECK(a.JournalAt(0, ta));
+   CHECK(ta.state == GBE_TXN_FILLED);
+   CHECK(a.Filled() == 1 && a.FilledMock() == 1 && a.FilledDemo() == 0);
+   CHECK(a.OnDealFill(ta.ticket, (ulong)8200, 2000.5, 0.10) == GBE_DEAL_APPLIED);
+   CHECK(a.JournalAt(0, ta));
+   CHECK(ta.state == GBE_TXN_FILLED);
+   CHECK_NEAR(ta.filled_volume, 0.10, 1e-12);
+   CHECK(a.Filled() == 1);                          // not counted twice
+   CHECK(a.FilledDemo() == 0);                      // the classification did not flip
+   CHECK(a.Overfilled() == 0);
+
+   PrintFormat("   deals: applied=%I64d dup=%I64d refused=%I64d unmatched=%I64d no_order=%I64d no_vol=%I64d overfilled=%I64d excess=%.2f",
+               x.DealApplied(), x.DealDuplicate(), c.DealRefused(), y.DealUnmatched(),
+               y.DealNoOrder(), z.DealNoVolume(), y.Overfilled(), y.OverfillVolume());
 }
 
 void OnStart()
@@ -559,6 +853,7 @@ void OnStart()
    TestRealGatewayGuards();
    TestFillClassAndTimeout();
    TestDealsAndEmptyAnswers();
+   TestDealAccounting();
    TestKillSwitch();
    TestTradeResults();
    TestRestartFloor();

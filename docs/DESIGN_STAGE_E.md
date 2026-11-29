@@ -78,6 +78,26 @@ REQUOTE/PRICE_CHANGED/PRICE_OFF/TIMEOUT/CONNECTION ⇒ **UNKNOWN** (لا إعا�
 **التعبئة من الصفقة لا من retcode (v1.20.1):** إشعار `DEAL_ADD` يحمل عادةً `retcode = 0`؛ لذلك
 `OnDealFill` تسجّل `FILLED` (أو `PARTIAL` إذا كان الحجم أقل من حجم النية) من الصفقة نفسها،
 و`OnTradeResult` تتجاهل أي `retcode = 0`. إشعار بلا إجابة لا يغيّر حالة أبداً.
+
+**محاسبة الصفقات (v1.20.2، exec v4):** مفتاحان لا يُخلطان:
+- **تذكرة الأمر** (`trans.order`) تختار بند اليومية. لا تُملأ أبداً بتذكرة صفقة (`res.deal`).
+  إن نجح `OrderSend` بلا `res.order` فالنتيجة **UNKNOWN** صريحة: لا رفض، لا إعادة إرسال،
+  و`OpenCount()` يبقى يرى المركز الحقيقي فيحمي `MAX_OPEN`.
+- **تذكرة الصفقة** (`trans.deal`) تثبت أن الإشعار جديد. تُفحص **قبل** أي تعديل على الحجم أو الحالة،
+  في مخزن ثابت السعة لكل نية (`GBE_EXEC_DEAL_CAP = 16`). عند امتلائه تُرفض الصفقة
+  (لا تُطبَّق أبداً) وتُعلَّم النية بـ`deal_overflow`؛ والتكرار المعروف يبقى «مكرراً» لا «مرفوضاً».
+  صفقة بلا تذكرة تُخزَّن كـ0 (تُلتقط إعادة الإرسال نفسها، وقد تُدمج صفقتان بلا تذكرة ⇒ نقص لا زيادة).
+
+**الحجم:** يُجمع في `filled_volume` ويُقصّ عند `intent.volume` دائماً. ما يزيد عن النية يذهب إلى
+`overfill_volume` ويُعدّ في `m_overfilled` (مرة لكل نية) و`m_overfill_volume`، ولا يدخل `filled_volume` أبداً.
+صفقة بحجم ≤ 0 غير قابلة للمحاسبة ⇒ تُرفض ولا تُخمَّن. صفقة على نية `REJECTED` لا تُحييها.
+
+**الانتقالات المتأخرة:** `UNKNOWN`/`EXPIRED` ثم صفقة ⇒ تنتقل النية إلى `PARTIAL`/`FILLED`
+عبر `ApplyState` الذي **ينقص** الدلو القديم وعدّاد سببه ثم **يزيد** الجديد مرة واحدة.
+`FILLED` نهائية ولا تُخفَّض. بسبب ذلك يبقى `Σ ReasonCount == Bars` صحيحاً بعد أي واقعة متأخرة.
+
+**إرجاع `OnDealFill`:** `ENUM_GBE_DEAL_RESULT` (NONE/DUP/APPLIED/REFUSED)؛ الـEA يزيد
+`txn_applied` عند `APPLIED` فقط، و`OnTradeResult` ترجع `bool` بالمعنى نفسه.
 **preflight قبل كل إرسال:** سعر سوق (Ask/Bid) موجود، الحجم على شبكة الرمز وداخل min/max،
 الوقف/الهدف في الجهة الصحيحة وبمسافة `SYMBOL_TRADE_STOPS_LEVEL` على الأقل، `OrderCalcMargin` ناجح
 والهامش الحر يغطيه، وطريقة التعبئة من `SYMBOL_FILLING_MODE`. أي فشل ⇒ `PREFLIGHT_FAILED` برفض،
@@ -85,7 +105,7 @@ REQUOTE/PRICE_CHANGED/PRICE_OFF/TIMEOUT/CONNECTION ⇒ **UNKNOWN** (لا إعا�
 
 ## 5. الحتمية والبصمة والإصدار
 
-- `#define GBE_EXEC_LOGIC_VERSION 1`.
+- `#define GBE_EXEC_LOGIC_VERSION 4` (v1.20.2: محاسبة الصفقات بالحجم والتذكرة).
 - بصمة مستقلة `ExecutionFingerprint()`: الإصدار + كل `ExecParams` + نوع البوابة.
 - بصمة حالة تراكمية `CTradeExecutor::Fp()`: بعد كل شمعة (السبب، الحالة، الحجم، السعر، عدد التذاكر…).
 - لا شيء يدخل البصمات القائمة، لا ملف أحداث، لا معرّفات أحداث.

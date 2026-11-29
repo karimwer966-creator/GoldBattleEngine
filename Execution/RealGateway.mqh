@@ -41,6 +41,7 @@ private:
    string m_last_detail;
    int    m_refusals;
    bool   m_cancel_noted;
+   bool   m_noticket_noted;
 
    ENUM_ORDER_TYPE OrderTypeOf(const OrderIntent &in) const
    {
@@ -82,6 +83,7 @@ public:
       m_last_detail  = "";
       m_refusals     = 0;
       m_cancel_noted = false;
+      m_noticket_noted = false;
    }
 
    void Config(const bool release_lock, const bool allow_real, const bool demo_only,
@@ -341,7 +343,7 @@ public:
       }
 
       ack.code   = (int)res.retcode;
-      ack.ticket = (res.order != 0) ? res.order : res.deal;
+      ack.ticket = res.order;                 // ORDER ticket only; res.deal is a different key and never goes here
       ack.fill_price = res.price;
       ack.ok = (res.retcode == TRADE_RETCODE_DONE ||
                 res.retcode == TRADE_RETCODE_PLACED ||
@@ -351,6 +353,22 @@ public:
          ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;
          Note(StringFormat("server refused the order (retcode=%u comment=%s)", res.retcode, res.comment),
               GBE_EXEC_R_GATEWAY_REFUSED);
+         return false;
+      }
+
+      // The server accepted the order but reported no order ticket: the order may
+      // exist at the broker, and nothing here can be tied to a deal. That is an
+      // UNKNOWN outcome: never a refusal, never a retry, and MAX_OPEN still sees
+      // the live position through OpenCount().
+      if(ack.ticket == 0)
+      {
+         ack.ok = false;
+         ack.reason = GBE_EXEC_R_UNKNOWN_OUTCOME;
+         if(!m_noticket_noted)
+         {
+            Print("[GW] the server accepted the order but returned no order ticket: the outcome is UNKNOWN, no fill can be attributed to it, and it will not be retried");
+            m_noticket_noted = true;
+         }
          return false;
       }
       return true;

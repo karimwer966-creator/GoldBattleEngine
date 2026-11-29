@@ -42,6 +42,15 @@ private:
    long        m_unknown;
    long        m_filled_mock;   // fills produced by an in-memory gateway
    long        m_filled_demo;   // fills reported by a real (demo) gateway
+   long        m_deal_applied;  // deals that moved a transaction
+   long        m_deal_duplicate; // repeated notifications of a deal already applied
+   long        m_deal_refused;  // matched but not applied (capacity full / rejected intent)
+   long        m_deal_unmatched; // deal whose order ticket is not in the journal
+   long        m_deal_no_order; // deal notification without an order ticket
+   long        m_deal_no_ticket; // deal applied without a deal ticket (no way to dedup later)
+   long        m_deal_no_volume; // deal without a usable volume: not counted as a fill
+   long        m_overfilled;    // transactions whose deals exceeded the intent volume
+   double      m_overfill_volume; // total volume reported beyond the intents
 
    void MixU(const ulong v)
    {
@@ -74,6 +83,15 @@ private:
       MixU((ulong)m_unknown);
       MixU((ulong)m_filled_mock);
       MixU((ulong)m_filled_demo);
+      MixU((ulong)m_deal_applied);
+      MixU((ulong)m_deal_duplicate);
+      MixU((ulong)m_deal_refused);
+      MixU((ulong)m_deal_unmatched);
+      MixU((ulong)m_deal_no_order);
+      MixU((ulong)m_deal_no_ticket);
+      MixU((ulong)m_deal_no_volume);
+      MixU((ulong)m_overfilled);
+      MixU((ulong)(long)MathRound(m_overfill_volume * 1000000.0));
       MixU((ulong)m_bars);
    }
 
@@ -98,6 +116,59 @@ private:
       MixBar();
    }
 
+   // The ONE place where a stored transaction changes state after it was
+   // created. It removes the classification the transaction already carried
+   // before adding the new one, and it moves the reason count with it, so a
+   // transaction is never counted in two buckets and the invariant
+   // "sum(reason counts) == bars" survives a late fact.
+   // A completed intent is never demoted: FILLED is final here.
+   // The caller owns MixBar()/m_last, exactly like before.
+   bool ApplyState(const int i, const ENUM_GBE_TXN_STATE st, const int reason,
+                   const double price, const bool broker_fact)
+   {
+      if(i < 0 || i >= m_jn) return false;
+      if(m_j[i].state == st) return false;
+      if(m_j[i].state == GBE_TXN_FILLED) return false;   // a filled intent stays filled
+
+      // Leave the state the transaction was counted in, if it was counted.
+      switch(m_j[i].state)
+      {
+         case GBE_TXN_PARTIAL:  m_partial--;  break;
+         case GBE_TXN_REJECTED: m_rejected--; break;
+         case GBE_TXN_EXPIRED:  m_expired--;  break;
+         case GBE_TXN_UNKNOWN:  m_unknown--;  break;
+         default: break;                     // PENDING/SENT/ACCEPTED/NONE are never counted
+      }
+      const int old_reason = m_j[i].reason;
+      if(old_reason != reason)
+      {
+         if(old_reason >= 0 && old_reason < GBE_EXEC_MAX_REASONS && m_reason[old_reason] > 0)
+            m_reason[old_reason]--;
+         if(reason >= 0 && reason < GBE_EXEC_MAX_REASONS)
+            m_reason[reason]++;
+      }
+
+      // Enter the new one, once.
+      switch(st)
+      {
+         case GBE_TXN_FILLED:
+            m_filled++;
+            if(broker_fact || m_j[i].gw_kind == GBE_GW_REAL) m_filled_demo++;
+            else                                            m_filled_mock++;
+            break;
+         case GBE_TXN_PARTIAL:  m_partial++;  break;
+         case GBE_TXN_REJECTED: m_rejected++; break;
+         case GBE_TXN_EXPIRED:  m_expired++;  break;
+         case GBE_TXN_UNKNOWN:  m_unknown++;  break;
+         default: break;
+      }
+
+      if(price > 0.0) m_j[i].fill_price = price;
+      m_j[i].state  = st;
+      m_j[i].reason = reason;
+      return true;
+   }
+
    // Aging out a transaction tries to cancel it, but never ASSUMES the cancel
    // worked: a confirmed cancel is EXPIRED/TIMEOUT, a failed one is an UNKNOWN
    // outcome (the order may still be alive at the broker). Nothing is retried
@@ -118,20 +189,8 @@ private:
             c.Reset();
             cancelled = gw.Cancel(m_j[i].ticket, c);
          }
-         if(cancelled)
-         {
-            m_j[i].state  = GBE_TXN_EXPIRED;
-            m_j[i].reason = GBE_EXEC_R_TIMEOUT;
-            m_expired++;
-            m_reason[GBE_EXEC_R_TIMEOUT]++;
-         }
-         else
-         {
-            m_j[i].state  = GBE_TXN_UNKNOWN;
-            m_j[i].reason = GBE_EXEC_R_UNKNOWN_OUTCOME;
-            m_unknown++;
-            m_reason[GBE_EXEC_R_UNKNOWN_OUTCOME]++;
-         }
+         if(cancelled) ApplyState(i, GBE_TXN_EXPIRED, GBE_EXEC_R_TIMEOUT, 0.0, false);
+         else          ApplyState(i, GBE_TXN_UNKNOWN, GBE_EXEC_R_UNKNOWN_OUTCOME, 0.0, false);
       }
    }
 
@@ -238,6 +297,15 @@ public:
       m_unknown = 0;
       m_filled_mock = 0;
       m_filled_demo = 0;
+      m_deal_applied = 0;
+      m_deal_duplicate = 0;
+      m_deal_refused = 0;
+      m_deal_unmatched = 0;
+      m_deal_no_order = 0;
+      m_deal_no_ticket = 0;
+      m_deal_no_volume = 0;
+      m_overfilled = 0;
+      m_overfill_volume = 0.0;
       m_ledger.Reset();
       ResetHash();
    }
@@ -290,10 +358,13 @@ public:
       if(!gw.Send(in, ack))
       {
          const int why0 = (ack.reason == GBE_EXEC_R_OK) ? GBE_EXEC_R_GATEWAY_REFUSED : ack.reason;
-         // A failure that is not a clean "no" (requote, timeout, connection) is an
-         // UNKNOWN outcome: recorded as such, never retried, never assumed cancelled.
+         // A failure that is not a clean "no" (requote, timeout, connection, or a
+         // gateway that says so itself) is an UNKNOWN outcome: recorded as such,
+         // never retried, never assumed cancelled.
          ENUM_GBE_TXN_STATE stf = GBE_TXN_REJECTED;
-         if(ack.code != 0 && GBE_ExecStateFromRetcode((uint)ack.code) == GBE_TXN_UNKNOWN)
+         if(why0 == GBE_EXEC_R_UNKNOWN_OUTCOME)
+            stf = GBE_TXN_UNKNOWN;               // the gateway declared the outcome unknown (no usable retcode)
+         else if(ack.code != 0 && GBE_ExecStateFromRetcode((uint)ack.code) == GBE_TXN_UNKNOWN)
             stf = GBE_TXN_UNKNOWN;
          if(stf == GBE_TXN_UNKNOWN) { m_unknown++; }
          else                       { m_rejected++; }
@@ -329,76 +400,128 @@ public:
 
    // Broker answer, routed by the EA's OnTradeTransaction. Pure mapping: no
    // I/O, no retry, no assumption that a timeout means cancelled.
-   void OnTradeResult(const ulong ticket, const uint retcode, const double price)
+   // Returns true only when the stored transaction actually changed.
+   bool OnTradeResult(const ulong ticket, const uint retcode, const double price)
    {
-      if(ticket == 0) return;
-      if(retcode == 0) return;          // no answer in this notification: change nothing
+      if(ticket == 0) return false;
+      if(retcode == 0) return false;          // no answer in this notification: change nothing
       for(int i = 0; i < m_jn; i++)
       {
          if(m_j[i].ticket != ticket) continue;
          m_j[i].retcode = retcode;
          const ENUM_GBE_TXN_STATE st = GBE_ExecStateFromRetcode(retcode);
-         if(st == m_j[i].state) return;                      // same answer twice
+         if(st == m_j[i].state) return false;                     // same answer twice
          if(GBE_ExecStateIsFinal(m_j[i].state) &&
-            st != GBE_TXN_FILLED && st != GBE_TXN_PARTIAL) return;
-         if(st == GBE_TXN_FILLED)       { m_filled++;  m_j[i].reason = GBE_EXEC_R_OK; }
-         else if(st == GBE_TXN_PARTIAL) { m_partial++; m_j[i].reason = GBE_EXEC_R_OK; }
-         else if(st == GBE_TXN_UNKNOWN) { m_unknown++; m_j[i].reason = GBE_EXEC_R_UNKNOWN_OUTCOME; }
-         else if(st == GBE_TXN_REJECTED){ m_rejected++; m_j[i].reason = GBE_EXEC_R_GATEWAY_REFUSED; }
-         if(price > 0.0) m_j[i].fill_price = price;
-         m_j[i].state = st;
+            st != GBE_TXN_FILLED && st != GBE_TXN_PARTIAL) return false;
+         const int why = (st == GBE_TXN_FILLED || st == GBE_TXN_PARTIAL) ? GBE_EXEC_R_OK
+                       : (st == GBE_TXN_UNKNOWN) ? GBE_EXEC_R_UNKNOWN_OUTCOME
+                       : GBE_EXEC_R_GATEWAY_REFUSED;
+         if(!ApplyState(i, st, why, price, false)) return false;
          m_last = i;
-         m_last_reason = m_j[i].reason;
+         m_last_reason = why;
          MixBar();
-         return;
+         return true;
       }
+      return false;
+   }
+
+   bool DealSeen(const int i, const ulong deal_ticket) const
+   {
+      for(int k = 0; k < m_j[i].deal_n; k++)
+         if(m_j[i].deals[k] == deal_ticket) return true;
+      return false;
    }
 
    // A deal that belongs to our order is a fill FACT, not a retcode. The EA calls
    // this on TRADE_TRANSACTION_DEAL_ADD, where the notification usually carries
-   // retcode 0. Volume 0 means "unknown" and is treated as a full fill; otherwise
-   // the deal volumes are accumulated against the intent volume.
-   // Only a real broker produces deals, so the fill is counted as demo-broker.
-   void OnDealFill(const ulong order_ticket, const double price, const double volume)
+   // retcode 0.
+   //
+   // ORDER ticket vs DEAL ticket: the ORDER ticket (trans.order) selects the
+   // journal entry; the DEAL ticket (trans.deal) only proves the notification is
+   // new. The deal ticket is checked BEFORE any volume or state is touched.
+   //
+   // Volume: the deals are accumulated against intent.volume and the total is
+   // clamped there. Anything the broker reports beyond the intent goes to
+   // overfill_volume and is counted, never added to filled_volume.
+   // A volume <= 0 cannot be accounted for: the deal is refused, not guessed.
+   // A deal for a rejected intent changes nothing.
+   // When the per-intent deal memory is full the deal is refused (never
+   // silently applied) and the transaction is flagged.
+   ENUM_GBE_DEAL_RESULT OnDealFill(const ulong order_ticket, const ulong deal_ticket,
+                                   const double price, const double volume)
    {
-      if(order_ticket == 0) return;
+      if(order_ticket == 0) { m_deal_no_order++; return GBE_DEAL_NONE; }
+
       for(int i = 0; i < m_jn; i++)
       {
          if(m_j[i].ticket != order_ticket) continue;
 
-         if(volume > 0.0) m_j[i].filled_volume += volume;
-         const bool full = (m_j[i].filled_volume <= 0.0) ||
-                           ((m_j[i].filled_volume + 1e-8) >= m_j[i].intent.volume);
+         // 1. duplicate first: a repeated notification never touches volume or state
+         if(DealSeen(i, deal_ticket)) { m_deal_duplicate++; return GBE_DEAL_DUPLICATE; }
+
+         // 2. no room to key the deal: refuse it and flag the transaction
+         if(m_j[i].deal_n >= GBE_EXEC_DEAL_CAP)
+         {
+            m_j[i].deal_overflow = true;
+            m_deal_refused++;
+            return GBE_DEAL_REFUSED;
+         }
+         // A missing deal ticket is stored as 0: it still dedups a repeated
+         // notification, and two distinct ticketless deals collapse into one
+         // (an undercount, never an overcount). It is counted so it is visible.
+         if(deal_ticket == 0) m_deal_no_ticket++;
+         m_j[i].deals[m_j[i].deal_n] = deal_ticket;
+         m_j[i].deal_n++;
+
+         // 3. a refusal is not undone by a deal notification
+         if(m_j[i].state == GBE_TXN_REJECTED) { m_deal_refused++; return GBE_DEAL_REFUSED; }
+
+         // 4. a volume we cannot read is not a fill
+         if(!(volume > 0.0))
+         {
+            m_deal_no_volume++;
+            if(price > 0.0) m_j[i].fill_price = price;
+            return GBE_DEAL_REFUSED;
+         }
+
+         // 5. accumulate, clamping at the intent volume
+         const double want   = m_j[i].intent.volume;
+         const double before = m_j[i].filled_volume;
+         const double room   = (want > before) ? (want - before) : 0.0;
+         const double take   = (volume < room) ? volume : room;
+         const double excess = volume - take;
+
+         m_deal_applied++;
+         if(take > 0.0)
+         {
+            m_j[i].filled_volume = before + take;
+            if(m_j[i].filled_volume > want) m_j[i].filled_volume = want;   // never above the intent
+         }
+         if(excess > 0.0)
+         {
+            if(m_j[i].overfill_volume <= 0.0) m_overfilled++;              // once per transaction
+            m_j[i].overfill_volume += excess;
+            m_overfill_volume      += excess;
+         }
+
+         const bool full = (want > 0.0) && ((m_j[i].filled_volume + 1e-8) >= want);
          const ENUM_GBE_TXN_STATE st = full ? GBE_TXN_FILLED : GBE_TXN_PARTIAL;
 
-         if(m_j[i].state == st)                       // same answer twice
+         if(m_j[i].state == st)                        // same stage, new deal: volume only
          {
             if(price > 0.0) m_j[i].fill_price = price;
-            return;
          }
-         if(m_j[i].state == GBE_TXN_FILLED) return;   // already fully filled
-
-         if(m_j[i].state == GBE_TXN_PARTIAL && st == GBE_TXN_FILLED)
+         else if(ApplyState(i, st, GBE_EXEC_R_OK, price, true))   // a deal is a broker fact
          {
-            m_partial--;                              // the intent is now complete
-            m_filled++;
-            m_filled_demo++;
+            m_last_reason = GBE_EXEC_R_OK;
          }
-         else if(st == GBE_TXN_PARTIAL) m_partial++;
-         else
-         {
-            m_filled++;
-            m_filled_demo++;
-         }
-
-         if(price > 0.0) m_j[i].fill_price = price;
-         m_j[i].state  = st;
-         m_j[i].reason = GBE_EXEC_R_OK;
          m_last = i;
-         m_last_reason = GBE_EXEC_R_OK;
          MixBar();
-         return;
+         return GBE_DEAL_APPLIED;
       }
+
+      m_deal_unmatched++;
+      return GBE_DEAL_NONE;
    }
 
    ExecParams Params() const { return m_p; }
@@ -411,6 +534,15 @@ public:
    long  Rejected()  const { return m_rejected; }
    long  Expired()   const { return m_expired; }
    long  Overwritten() const { return m_overwritten; }
+   long  DealApplied()   const { return m_deal_applied; }
+   long  DealDuplicate() const { return m_deal_duplicate; }
+   long  DealRefused()   const { return m_deal_refused; }
+   long  DealUnmatched() const { return m_deal_unmatched; }
+   long  DealNoOrder()   const { return m_deal_no_order; }
+   long  DealNoTicket()  const { return m_deal_no_ticket; }
+   long  DealNoVolume()  const { return m_deal_no_volume; }
+   long  Overfilled()    const { return m_overfilled; }
+   double OverfillVolume() const { return m_overfill_volume; }
    int   LastReason() const { return m_last_reason; }
    bool  HasLast()    const { return m_last >= 0; }
    long  ReasonCount(const int r) const

@@ -182,7 +182,7 @@ ulong  g_fp_risk    = 0;       // بصمة المخاطرة
 ulong  g_fp_exec    = 0;       // بصمة التنفيذ
 ulong  g_sym_hash   = 0;       // بصمة الرمز (لأصل النية لا للبصمات القائمة)
 long   g_txn_seen   = 0;       // أحداث OnTradeTransaction المستلمة
-long   g_txn_applied = 0;      // إشعارات حملت إجابة (retcode != 0) أو صفقة فعلية
+long   g_txn_applied = 0;      // إشعارات غيّرت معاملة فعلاً (لا الصفقات الغريبة ولا المكرّرة)
 long   g_bars_done  = 0;       // شموع M5 المعالجة بعد الـ warm-up
 long   g_store_fail = 0;
 long   g_store_start = 0;      // عدد سجلات الملف عند بدء هذه الجلسة (بداية Replay)
@@ -1486,12 +1486,13 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    if(trans.symbol != "" && trans.symbol != _Symbol) return;   // رموز أخرى لا تخصّنا
 
    // إشعار الصفقة: الحقيقة فيه هي الصفقة، لا retcode (وغالباً retcode = 0).
+   // تذكرة الأمر تختار المعاملة، وتذكرة الصفقة تثبت أن الإشعار جديد.
+   // applied لا يزيد إلا إذا تغيّرت معاملة فعلاً (صفقة غريبة أو مكرّرة لا تُحتسب).
    if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
    {
       g_txn_seen++;
-      if(trans.order == 0) return;
-      g_exec.OnDealFill(trans.order, trans.price, trans.volume);
-      g_txn_applied++;
+      const ENUM_GBE_DEAL_RESULT dr = g_exec.OnDealFill(trans.order, trans.deal, trans.price, trans.volume);
+      if(dr == GBE_DEAL_APPLIED) g_txn_applied++;
       return;
    }
    // إشعار أمر بلا retcode ليس إجابة: لا يغيّر أي حالة.
@@ -1501,8 +1502,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    {
       g_txn_seen++;
       if(result.retcode == 0) return;
-      g_exec.OnTradeResult(trans.order, (uint)result.retcode, result.price);
-      g_txn_applied++;
+      if(g_exec.OnTradeResult(trans.order, (uint)result.retcode, result.price)) g_txn_applied++;
    }
 }
 
@@ -1594,6 +1594,11 @@ void OnDeinit(const int reason)
                   has ? TxnStateName(tx.state) : "NONE",
                   has ? tx.retcode : (uint)0,
                   ExecReasonName(g_exec.LastReason()), g_txn_seen, g_txn_applied, GBE_Hex64(g_exec.Fp()));
+      // سطر جديد (لا يغيّر السطر السابق): محاسبة الصفقات، لتمييز الغريب والمكرّر والزائد.
+      PrintFormat("[EXEC] deals: applied=%I64d | duplicate=%I64d | refused=%I64d | unmatched=%I64d | no_order=%I64d | no_ticket=%I64d | no_volume=%I64d | overfilled=%I64d | excess=%.2f",
+                  g_exec.DealApplied(), g_exec.DealDuplicate(), g_exec.DealRefused(),
+                  g_exec.DealUnmatched(), g_exec.DealNoOrder(), g_exec.DealNoTicket(),
+                  g_exec.DealNoVolume(), g_exec.Overfilled(), g_exec.OverfillVolume());
    }
    if(g_exec_on && InpExecPersistState)
    {
