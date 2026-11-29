@@ -72,15 +72,19 @@ Strategy Tester، **XAUUSD M5**، 2026.01.01 → 2026.11.27، وكل الطبق�
 [RISK] replay from store: MATCH | records=… | bars=… | approved=… | rejected=… | fp=<hex>
 ```
 
+> **تمّ التحقق فعلياً (تشغيل المالك 2026-11-29):** الاختبارات الخمسة عشر نجحت كلها — 11,134 تحقّقاً،
+> صفر فشل. انظر `docs/REVIEW_v1.20.md §7`. ما تبقّى غير متحقَّق: تشغيل الـEA على بيانات حقيقية،
+> وإعادة الإنتاج، وأي إرسال.
+
 ### 2.6 التنفيذ على الوهمي (لا يُرسل شيئاً)
 `InpExecEnabled=true` + `InpExecMode=AUTO` (أو SIGNALS_ONLY) + `InpExecMaxOpen=1000` +
 `InpExecTimeoutBars=5` + ابقِ `InpExecReleaseLock=false` و`InpExecAllowRealSend=false`.
 المتوقع:
 ```
 GoldBattleEngine: AUTO مطلوب، لكن الإرسال الحقيقي مقفول (release lock=OFF | allow real send=off) | …
-[EXEC] enabled | exec v=2 | requested_mode=GBE_EXEC_AUTO | gateway=dryrun | send=NO (no gateway can send) | fills=mock(in-memory) | …
+[EXEC] enabled | exec v=3 | requested_mode=GBE_EXEC_AUTO | gateway=dryrun | send=NO (no gateway can send) | fills=mock(in-memory) | …
 [EXEC] reconcile | gateway=dryrun | fills=mock(in-memory) | positions(magic+symbol)=0 | max_open=1000 | journal=0 | kill_switch=off
-[EXEC] bars=… | intents=… | filled=… (mock=… demo=0) | partial=… | rejected=… | expired=… | unknown=… | …
+[EXEC] bars=… | intents=… | filled=… (mock=… demo=0) | partial=… | rejected=… | expired=… | unknown=… | txn: seen=… applied=… | …
 [EXEC] replay from store: MATCH | …
 ```
 يجب أن يكون `demo=0` دائماً في هذا الوضع، و`rejected=0` إن كانت المخاطرة توافق كل شمعة.
@@ -140,3 +144,10 @@ GoldBattleEngine: AUTO مطلوب، لكن الإرسال الحقيقي مقف�
 4. الأدلة مقتطعة عند 8 (تُسقَط أحدث معرّفات Control).
 5. `InpRiskMaxPositions` على لقطة مجمّدة؛ السقف الفعلي `InpExecMaxOpen`.
 6. الوقف ليس ضماناً لأقصى خسارة.
+
+## 6. ما تغيّر بعد أول تشغيل ناجح (v1.20.1)
+
+- `GBE_EXEC_LOGIC_VERSION` = **3** (مسار التعبئة الحقيقية صار يعتمد على الصفقة لا على retcode).
+- سطر `[EXEC]` الختامي يحمل `txn: seen=N applied=M` بدل `txn_seen=N`.
+- `TestRecon` صار 11 مجموعة (المجموعة الجديدة §11).
+- **F7 المطلوب الآن (5 برامج):** `TestExec` · `TestRecon` · `TestIntegration` · `TestPerf` · `GoldBattleEngine.mq5`.

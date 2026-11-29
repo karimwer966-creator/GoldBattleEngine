@@ -182,6 +182,7 @@ ulong  g_fp_risk    = 0;       // بصمة المخاطرة
 ulong  g_fp_exec    = 0;       // بصمة التنفيذ
 ulong  g_sym_hash   = 0;       // بصمة الرمز (لأصل النية لا للبصمات القائمة)
 long   g_txn_seen   = 0;       // أحداث OnTradeTransaction المستلمة
+long   g_txn_applied = 0;      // إشعارات حملت إجابة (retcode != 0) أو صفقة فعلية
 long   g_bars_done  = 0;       // شموع M5 المعالجة بعد الـ warm-up
 long   g_store_fail = 0;
 long   g_store_start = 0;      // عدد سجلات الملف عند بدء هذه الجلسة (بداية Replay)
@@ -1077,7 +1078,7 @@ int OnInit()
    g_n_expired = 0; g_n_evicted = 0;
    g_w_created = 0; g_w_expired = 0; g_w_evicted = 0;
    g_ctrl_fed = 0; g_ctrl_flips = 0; g_ctrl_prev = GBE_CONTROL_CONTESTED;
-   g_fp_story = 0; g_story_fed = 0; g_fp_dec = 0; g_fp_risk = 0; g_fp_exec = 0; g_sym_hash = 0; g_txn_seen = 0;
+   g_fp_story = 0; g_story_fed = 0; g_fp_dec = 0; g_fp_risk = 0; g_fp_exec = 0; g_sym_hash = 0; g_txn_seen = 0; g_txn_applied = 0;
 
    if(!g_events.Init(512))                            return INIT_FAILED;
    if(!g_data.Init(_Symbol, InpM5Bars, InpHtfBars))   return INIT_FAILED;
@@ -1482,12 +1483,27 @@ void OnTick()
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
 {
    if(!g_exec_on) return;
-   if(trans.type != TRADE_TRANSACTION_DEAL_ADD &&
-      trans.type != TRADE_TRANSACTION_ORDER_ADD &&
-      trans.type != TRADE_TRANSACTION_ORDER_UPDATE &&
-      trans.type != TRADE_TRANSACTION_ORDER_DELETE) return;
-   g_txn_seen++;
-   g_exec.OnTradeResult(trans.order, (uint)result.retcode, result.price);
+   if(trans.symbol != "" && trans.symbol != _Symbol) return;   // رموز أخرى لا تخصّنا
+
+   // إشعار الصفقة: الحقيقة فيه هي الصفقة، لا retcode (وغالباً retcode = 0).
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
+   {
+      g_txn_seen++;
+      if(trans.order == 0) return;
+      g_exec.OnDealFill(trans.order, trans.price, trans.volume);
+      g_txn_applied++;
+      return;
+   }
+   // إشعار أمر بلا retcode ليس إجابة: لا يغيّر أي حالة.
+   if(trans.type == TRADE_TRANSACTION_ORDER_ADD ||
+      trans.type == TRADE_TRANSACTION_ORDER_UPDATE ||
+      trans.type == TRADE_TRANSACTION_ORDER_DELETE)
+   {
+      g_txn_seen++;
+      if(result.retcode == 0) return;
+      g_exec.OnTradeResult(trans.order, (uint)result.retcode, result.price);
+      g_txn_applied++;
+   }
 }
 
 void OnDeinit(const int reason)
@@ -1569,7 +1585,7 @@ void OnDeinit(const int reason)
       Transaction tx;
       tx.Reset();
       const bool has = g_exec.JournalAt(0, tx);
-      PrintFormat("[EXEC] bars=%I64d | intents=%I64d | filled=%I64d (mock=%I64d demo=%I64d) | partial=%I64d | rejected=%I64d | expired=%I64d | unknown=%I64d | open=%d | last=ticket:%I64u state:%s retcode:%u reason:%s | txn_seen=%I64d | fp=%s",
+      PrintFormat("[EXEC] bars=%I64d | intents=%I64d | filled=%I64d (mock=%I64d demo=%I64d) | partial=%I64d | rejected=%I64d | expired=%I64d | unknown=%I64d | open=%d | last=ticket:%I64u state:%s retcode:%u reason:%s | txn: seen=%I64d applied=%I64d | fp=%s",
                   g_exec.Bars(), g_exec.Intents(), g_exec.Filled(), g_exec.FilledMock(), g_exec.FilledDemo(),
                   g_exec.Partial(), g_exec.Rejected(),
                   g_exec.Expired(), g_exec.Unknown(),
@@ -1577,7 +1593,7 @@ void OnDeinit(const int reason)
                   has ? tx.ticket : (ulong)0,
                   has ? TxnStateName(tx.state) : "NONE",
                   has ? tx.retcode : (uint)0,
-                  ExecReasonName(g_exec.LastReason()), g_txn_seen, GBE_Hex64(g_exec.Fp()));
+                  ExecReasonName(g_exec.LastReason()), g_txn_seen, g_txn_applied, GBE_Hex64(g_exec.Fp()));
    }
    if(g_exec_on && InpExecPersistState)
    {

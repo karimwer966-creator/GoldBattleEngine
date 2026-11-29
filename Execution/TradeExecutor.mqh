@@ -332,6 +332,7 @@ public:
    void OnTradeResult(const ulong ticket, const uint retcode, const double price)
    {
       if(ticket == 0) return;
+      if(retcode == 0) return;          // no answer in this notification: change nothing
       for(int i = 0; i < m_jn; i++)
       {
          if(m_j[i].ticket != ticket) continue;
@@ -348,6 +349,53 @@ public:
          m_j[i].state = st;
          m_last = i;
          m_last_reason = m_j[i].reason;
+         MixBar();
+         return;
+      }
+   }
+
+   // A deal that belongs to our order is a fill FACT, not a retcode. The EA calls
+   // this on TRADE_TRANSACTION_DEAL_ADD, where the notification usually carries
+   // retcode 0. Volume 0 means "unknown" and is treated as a full fill; otherwise
+   // the deal volumes are accumulated against the intent volume.
+   // Only a real broker produces deals, so the fill is counted as demo-broker.
+   void OnDealFill(const ulong order_ticket, const double price, const double volume)
+   {
+      if(order_ticket == 0) return;
+      for(int i = 0; i < m_jn; i++)
+      {
+         if(m_j[i].ticket != order_ticket) continue;
+
+         if(volume > 0.0) m_j[i].filled_volume += volume;
+         const bool full = (m_j[i].filled_volume <= 0.0) ||
+                           ((m_j[i].filled_volume + 1e-8) >= m_j[i].intent.volume);
+         const ENUM_GBE_TXN_STATE st = full ? GBE_TXN_FILLED : GBE_TXN_PARTIAL;
+
+         if(m_j[i].state == st)                       // same answer twice
+         {
+            if(price > 0.0) m_j[i].fill_price = price;
+            return;
+         }
+         if(m_j[i].state == GBE_TXN_FILLED) return;   // already fully filled
+
+         if(m_j[i].state == GBE_TXN_PARTIAL && st == GBE_TXN_FILLED)
+         {
+            m_partial--;                              // the intent is now complete
+            m_filled++;
+            m_filled_demo++;
+         }
+         else if(st == GBE_TXN_PARTIAL) m_partial++;
+         else
+         {
+            m_filled++;
+            m_filled_demo++;
+         }
+
+         if(price > 0.0) m_j[i].fill_price = price;
+         m_j[i].state  = st;
+         m_j[i].reason = GBE_EXEC_R_OK;
+         m_last = i;
+         m_last_reason = GBE_EXEC_R_OK;
          MixBar();
          return;
       }

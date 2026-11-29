@@ -40,6 +40,7 @@ private:
    int    m_last_block;
    string m_last_detail;
    int    m_refusals;
+   bool   m_cancel_noted;
 
    ENUM_ORDER_TYPE OrderTypeOf(const OrderIntent &in) const
    {
@@ -80,6 +81,7 @@ public:
       m_last_block   = GBE_EXEC_R_REAL_SEND_LOCKED;
       m_last_detail  = "";
       m_refusals     = 0;
+      m_cancel_noted = false;
    }
 
    void Config(const bool release_lock, const bool allow_real, const bool demo_only,
@@ -108,6 +110,21 @@ public:
    bool   DemoOnly()        const { return m_demo_only; }
    ulong  Magic()           const { return m_magic; }
    int    Deviation()       const { return m_deviation_pts; }
+
+   // This gateway only sends market deals, so there is no pending order to
+   // recall. A cancel is refused and the executor records an UNKNOWN outcome
+   // instead of assuming the order is gone.
+   virtual bool Cancel(const ulong ticket, GatewayAck &ack)
+   {
+      ack.Reset();
+      ack.reason = GBE_EXEC_R_GATEWAY_NOT_IMPLEMENTED;
+      if(!m_cancel_noted)
+      {
+         Print("[GW] cancel is not implemented: a market order cannot be recalled; an unanswered send stays UNKNOWN");
+         m_cancel_noted = true;
+      }
+      return false;
+   }
 
    // Account/symbol readiness only: this is what the EA prints at start-up so
    // the operator can see, before any signal, whether a send would be allowed.

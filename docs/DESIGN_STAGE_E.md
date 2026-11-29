@@ -75,6 +75,9 @@ REQUOTE/PRICE_CHANGED/PRICE_OFF/TIMEOUT/CONNECTION ⇒ **UNKNOWN** (لا إعا�
 `OnTradeTransaction` في EA تمرّر `trans.order/retcode/price` إلى `CTradeExecutor::OnTradeResult`؛
 الحالة النهائية لا تُستبدل برفض لاحق، والإجابة المكررة لا تُعدّ مرتين.
 **KillSwitch:** `ExecParams.kill_switch` أول بوابة، قبل التعطيل وقبل كل شيء.
+**التعبئة من الصفقة لا من retcode (v1.20.1):** إشعار `DEAL_ADD` يحمل عادةً `retcode = 0`؛ لذلك
+`OnDealFill` تسجّل `FILLED` (أو `PARTIAL` إذا كان الحجم أقل من حجم النية) من الصفقة نفسها،
+و`OnTradeResult` تتجاهل أي `retcode = 0`. إشعار بلا إجابة لا يغيّر حالة أبداً.
 **preflight قبل كل إرسال:** سعر سوق (Ask/Bid) موجود، الحجم على شبكة الرمز وداخل min/max،
 الوقف/الهدف في الجهة الصحيحة وبمسافة `SYMBOL_TRADE_STOPS_LEVEL` على الأقل، `OrderCalcMargin` ناجح
 والهامش الحر يغطيه، وطريقة التعبئة من `SYMBOL_FILLING_MODE`. أي فشل ⇒ `PREFLIGHT_FAILED` برفض،
