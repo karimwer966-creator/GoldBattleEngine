@@ -482,6 +482,74 @@ void TestFillClassAndTimeout()
    CHECK(z.FilledDemo() == 0);
 }
 
+// ---------------- 11. a deal is a fact, an empty answer is not --------------
+void TestDealsAndEmptyAnswers()
+{
+   Print("-- Recon: a deal is a fact, an empty answer changes nothing");
+
+   ExecParams p;
+   MkParamsC(p);
+   CDryRunGateway gw;
+   gw.SetFillEnabled(false);                 // acknowledged with a ticket, not filled
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   x.OnBar(MkApproved(TC0), gw, 1);
+   Transaction t;
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_ACCEPTED);
+   const ulong tk = t.ticket;
+
+   // An ORDER_UPDATE style notification without a retcode is not an answer.
+   x.OnTradeResult(tk, 0, 0.0);
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_ACCEPTED);
+   CHECK(x.Rejected() == 0);
+   CHECK(x.Unknown() == 0);
+   CHECK(x.Filled() == 0);
+
+   // The deal arrives: that IS the fill, even with no retcode at all.
+   x.OnDealFill(tk, 2000.25, 0.10);
+   CHECK(x.JournalAt(0, t));
+   CHECK(t.state == GBE_TXN_FILLED);
+   CHECK_NEAR(t.fill_price, 2000.25, 1e-9);
+   CHECK(x.Filled() == 1);
+   CHECK(x.FilledDemo() == 1);
+   CHECK(x.FilledMock() == 0);
+
+   // The same deal twice is still one fill.
+   x.OnDealFill(tk, 2000.25, 0.10);
+   CHECK(x.Filled() == 1);
+
+   // A deal for a ticket we never opened is ignored.
+   x.OnDealFill((ulong)999999, 1.0, 1.0);
+   CHECK(x.Filled() == 1);
+
+   // A smaller deal is a partial fill, and a later refusal cannot undo it.
+   x.OnBar(MkApproved(TC0 + 300, 2010.0), gw, 1);
+   Transaction t1;
+   CHECK(x.JournalAt(0, t1));
+   const ulong tk1 = t1.ticket;
+   x.OnDealFill(tk1, 2010.5, 0.04);          // the intent was 0.10
+   CHECK(x.JournalAt(0, t1));
+   CHECK(t1.state == GBE_TXN_PARTIAL);
+   CHECK(x.Partial() == 1);
+   x.OnTradeResult(tk1, TRADE_RETCODE_REJECT, 0.0);
+   CHECK(x.JournalAt(0, t1));
+   CHECK(t1.state == GBE_TXN_PARTIAL);
+
+   // The rest of the deal arrives: the intent is complete, counted once.
+   x.OnDealFill(tk1, 2010.6, 0.06);          // 0.04 + 0.06 = 0.10
+   CHECK(x.JournalAt(0, t1));
+   CHECK(t1.state == GBE_TXN_FILLED);
+   CHECK(x.Partial() == 0);
+   CHECK(x.Filled() == 2);
+
+   // A duplicate of the last deal changes nothing.
+   x.OnDealFill(tk1, 2010.6, 0.06);
+   CHECK(x.Filled() == 2);
+}
+
 void OnStart()
 {
    g_tests_run = 0;
@@ -490,6 +558,7 @@ void OnStart()
    TestAckStates();
    TestRealGatewayGuards();
    TestFillClassAndTimeout();
+   TestDealsAndEmptyAnswers();
    TestKillSwitch();
    TestTradeResults();
    TestRestartFloor();

@@ -123,3 +123,49 @@
   `StoryBattle best; best = c;` · تحذيرات «غير مستعمل».
 - `TestRecon` (10 مجموعات) و`TestPerf` تُرجمتا بصفر تحذير ⇒ الواجهات الجديدة متسقة.
 - **لم يُشغَّل أي برنامج بعد**: الترجمة ليست اختباراً. كل الأرقام لا تزال UNVERIFIED.
+
+## 7. سجل التحقق الفعلي — تشغيل المالك (2026-11-29)
+
+مُشغَّل على شارت XAUUSD M15 (سكربتات). **15 برنامجاً · 11,134 تحقّقاً · 0 فشل.**
+
+| البرنامج | النتيجة | ملاحظة |
+|---|---|---|
+| TestControl | 152 / 0 | |
+| TestDecision | 5153 / 0 | `walk: bars=2000 setups=2000 buy=1994 sell=6` |
+| TestExec | 117 / 0 | `journal: newest id=70 oldest kept id=7 overwritten=6` |
+| TestFingerprint | 128 / 0 | `EA-default config fingerprint (XAUUSD) = EFAAEAF1CE71C0B0` |
+| TestIntegration | 57 / 0 | `chain: setups=600 approvals=600 fills=600 risk_rej=0` |
+| TestLevels | 34 / 0 | |
+| TestPerf | 5 / 0 | `risk only 0.058 us/bar` · `risk+exec 0.246 us/bar` |
+| TestPerformance | bench | RingBuffer 2.1 ns/op · deque vs naive صحيح |
+| TestPhase2 | 503 / 0 | |
+| TestPhase3 | 185 / 0 | `created=321 expired=97 evicted=223 active=1` |
+| TestRecon | 124 / 0 | يشمل بوابات البوابة الحقيقية و`[GW] refused … release lock is OFF` |
+| TestRejection | 79 / 0 | |
+| TestRisk | 151 / 0 | |
+| TestStory | 4355 / 0 | |
+| TestStructures | 91 / 0 | |
+
+**ما يعنيه هذا:** محرّك الأحداث والمستويات والمعارك والتحكّم والقصة والقرار والمخاطرة والتنفيذ الوهمي
+تعمل كما تصف اختباراتها، وبصمة الإعداد الافتراضي لم تتغيّر. **ثلاثة البرامج التي فشلت ترجمتها سابقاً
+تعمل الآن** (TestExec · TestRisk · TestIntegration) ⇒ إصلاح PR #5 صحيح.
+
+**ما لا يعنيه:** لم يُشغَّل الـEA على بيانات حقيقية، ولا إعادة الإنتاج، ولا أي إرسال.
+
+## 8. خلل مؤكَّد اكتُشف بعد التشغيل وأُصلح
+
+| # | الموضع | الجذر | الخطورة |
+|---|---|---|---|
+| **E1** | `TradeExecutor::OnTradeResult` + `EA::OnTradeTransaction` | `GBE_ExecStateFromRetcode(0)` يعيد `REJECTED`، وإشعارات `ORDER_UPDATE`/`DEAL_ADD` في المنصّة تحمل **retcode = 0** غالباً ⇒ كانت ستُسجّل صفقة حيّة «مرفوضة»، والأخطر: **تعبئة حقيقية لا تُسجَّل أبداً** لأن `DEAL_ADD` لا يحمل retcode | عالية (مسار حقيقي فقط؛ الاختبارات تمرّر retcodes صريحة فلا تراها) |
+
+**الإصلاح (جذري، لا تجميلي):**
+1. `OnTradeResult`: `if(retcode == 0) return;` — إشعار بلا إجابة لا يغيّر حالة.
+2. `OnDealFill(ticket, price, volume)` جديدة: **الصفقة حقيقة**، تُسجّل `FILLED` (أو `PARTIAL` إذا كان
+   حجم الصفقة أقل من حجم النية)، ومعاملة مكرّرة لا تُعدّ مرتين، وتذكرة لا نعرفها تُتجاهل.
+3. EA: `OnTradeTransaction` صار يوجّه `DEAL_ADD` إلى `OnDealFill`، ويُهمل إشعارات الأوامر بلا retcode،
+   ويُهمل رموزاً غير رمز الشارت، ويعدّ `seen` مقابل `applied` في الملخّص.
+4. `CRealGateway::Cancel`: يُعلن مرة واحدة أن الإلغاء غير منفَّذ (أمر سوق لا يُسترد) ⇒ المصير `UNKNOWN`
+   لا «ملغى».
+5. `GBE_EXEC_LOGIC_VERSION` 2 → **3** (تغيّر نتيجة مسار التعبئة الحقيقية).
+6. اختبار جديد `TestRecon §11`: retcode 0 لا يغيّر شيئاً · صفقة كاملة ⇒ FILLED (demo) · صفقة مكرّرة ⇒ لا
+   عدّ مزدوج · صفقة جزئية ⇒ PARTIAL محصّنة ضد رفض لاحق · تذكرة غريبة ⇒ تُتجاهل.
