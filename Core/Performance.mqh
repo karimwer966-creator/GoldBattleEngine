@@ -40,6 +40,10 @@ public:
       m_calls++; m_total += d;
       if(d > m_max) m_max = d;
    }
+   ulong  Calls() const { return m_calls; }
+   double AvgUs() const { return (m_calls > 0) ? ((double)m_total / (double)m_calls) : 0.0; }
+   ulong  Max()   const { return m_max; }
+
    void Report() const
    {
       if(m_calls == 0) return;

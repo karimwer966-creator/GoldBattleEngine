@@ -183,6 +183,9 @@ ulong  g_fp_exec    = 0;       // بصمة التنفيذ
 ulong  g_sym_hash   = 0;       // بصمة الرمز (لأصل النية لا للبصمات القائمة)
 long   g_txn_seen   = 0;       // أحداث OnTradeTransaction المستلمة
 long   g_txn_applied = 0;      // إشعارات غيّرت معاملة فعلاً (لا الصفقات الغريبة ولا المكرّرة)
+int    g_deal_foreign = 0;     // صفقات لا تخصّ أي حجز (تُطبع أول 5 فقط، ثم تُعدّ بصمت)
+long   g_data_bad      = 0;    // شموع غير قابلة للاستخدام (INVALID_MARKET_DATA)
+long   g_data_wait     = 0;    // مرات انتظار التاريخ (INSUFFICIENT_HISTORY)
 long   g_bars_done  = 0;       // شموع M5 المعالجة بعد الـ warm-up
 long   g_store_fail = 0;
 long   g_store_start = 0;      // عدد سجلات الملف عند بدء هذه الجلسة (بداية Replay)
@@ -739,6 +742,20 @@ string ExecReasonName(const int r)
       case GBE_EXEC_R_UNKNOWN_OUTCOME:         return "UNKNOWN_OUTCOME";
       case GBE_EXEC_R_IDENTITY_REPLAY:         return "IDENTITY_REPLAY";
       case GBE_EXEC_R_PREFLIGHT_FAILED:        return "PREFLIGHT_FAILED";
+      case GBE_EXEC_R_REGISTRY_FULL:           return "REGISTRY_FULL";
+   }
+   return "?";
+}
+
+// أسماء نتيجة معالجة الصفقة (للسجل فقط؛ لا تُغيّر أي حالة).
+string DealResultName(const ENUM_GBE_DEAL_RESULT r)
+{
+   switch(r)
+   {
+      case GBE_DEAL_NONE:      return "NONE(unmatched)";
+      case GBE_DEAL_DUPLICATE: return "DUPLICATE(inert)";
+      case GBE_DEAL_APPLIED:   return "APPLIED";
+      case GBE_DEAL_REFUSED:   return "REFUSED";
    }
    return "?";
 }
@@ -1039,6 +1056,23 @@ int OnInit()
       Print("GoldBattleEngine: InpExecDemoOnly=false مرفوض: هذه النسخة لا ترسل إلا إلى حساب تجريبي، بلا تجاوز.");
       return INIT_PARAMETERS_INCORRECT;
    }
+   // سطر أمان واحد يوصّف البيئة قبل أي شيء آخر: نوع الحساب، الأقفال، وما لا تدعمه هذه النسخة.
+   {
+      const long am = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+      string mode = "UNKNOWN";
+      if(am == (long)ACCOUNT_TRADE_MODE_DEMO)         mode = "DEMO";
+      else if(am == (long)ACCOUNT_TRADE_MODE_CONTEST) mode = "CONTEST";
+      else if(am == (long)ACCOUNT_TRADE_MODE_REAL)    mode = "REAL";
+      PrintFormat("[SAFETY] account mode=%s | terminal trade_allowed=%s | account trade_allowed=%s | expert_allowed=%s | demo_only=%s | REAL account: BLOCKED (no input can override) | execution release lock=%s | allow real send=%s | recovery after restart: RECOVERY_NOT_SUPPORTED (R6 is design only)",
+                  mode,
+                  (bool)MQLInfoInteger(MQL_TRADE_ALLOWED) ? "yes" : "no",
+                  (bool)AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) ? "yes" : "no",
+                  (bool)AccountInfoInteger(ACCOUNT_TRADE_EXPERT) ? "yes" : "no",
+                  InpExecDemoOnly ? "ON" : "off",
+                  InpExecReleaseLock ? "ON" : "OFF",
+                  InpExecAllowRealSend ? "on" : "off");
+   }
+
    // وضع التنفيذ يجب أن يسمح بالتنفيذ أصلاً.
    if(InpExecEnabled && InpExecMode == GBE_EXEC_DISABLED)
    {
@@ -1079,6 +1113,8 @@ int OnInit()
    g_w_created = 0; g_w_expired = 0; g_w_evicted = 0;
    g_ctrl_fed = 0; g_ctrl_flips = 0; g_ctrl_prev = GBE_CONTROL_CONTESTED;
    g_fp_story = 0; g_story_fed = 0; g_fp_dec = 0; g_fp_risk = 0; g_fp_exec = 0; g_sym_hash = 0; g_txn_seen = 0; g_txn_applied = 0;
+   g_deal_foreign = 0;
+   g_data_bad = 0; g_data_wait = 0;
 
    if(!g_events.Init(512))                            return INIT_FAILED;
    if(!g_data.Init(_Symbol, InpM5Bars, InpHtfBars))   return INIT_FAILED;
@@ -1249,6 +1285,8 @@ int OnInit()
          Print("GoldBattleEngine: الإرسال الحقيقي يحتاج InpExecPersistState=true. بلا أرضية استئناف محفوظة لا يمكن ضمان منع التكرار بعد إعادة التشغيل ⇒ رفض.");
          return INIT_PARAMETERS_INCORRECT;
       }
+      PrintFormat("[REGISTRY] capacity=%d slots | journal cap=%d is diagnostic only | overflow policy: refuse BEFORE the gateway | automatic eviction: NO | unresolved entries are never released",
+                  g_exec.RegistryCapacity(), GBE_EXEC_JOURNAL_CAP);
       g_fp_exec = ExecFingerprint(g_xp);
       g_exec_state.SetName(InpExecStateFile);
       if(InpExecPersistState)
@@ -1367,6 +1405,20 @@ int OnInit()
                   InpExecDemoOnly ? "yes" : "no", InpExecKillSwitch ? "ON" : "off",
                   g_xp.max_open, g_xp.timeout_bars, g_xp.dedup_bars, GBE_Hex64(g_fp_exec));
 
+   // سطران جديدان: مجموعتا [INIT] و[SAFETY] (مفردات أسباب الرفض المسماة).
+   PrintFormat("[INIT] v1.20 phase 6 | symbol=%s digits=%d point=%.5f | timeframes=D1,H4,H1,M15,M5 (top-down) | ATR(%d) seeded=%s | layers: detect=%s control=%s story=%s decision=%s risk=%s exec=%s(%s) | caps: journal=%d registry=%d deals=%d | config=%s",
+               _Symbol,
+               (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS),
+               SymbolInfoDouble(_Symbol, SYMBOL_POINT),
+               InpAtrPeriod, g_atr.IsReady() ? "yes" : "no",
+               g_detect ? "on" : "off", g_ctrl_on ? "on" : "off", g_story_on ? "on" : "off",
+               g_dec_on ? "on" : "off", g_risk_on ? "on" : "off",
+               g_exec_on ? "on" : "off", g_exec_on ? GwName(g_xp.gateway) : "none",
+               GBE_EXEC_JOURNAL_CAP, g_exec.RegistryCapacity(), GBE_EXEC_DEAL_CAP,
+               GBE_Hex64(g_fp));
+   PrintFormat("[SAFETY] refusal vocabulary (named in [EXEC]/[RISK]/[DEAL]/[REGISTRY]/[RECON] lines) | DEMO_ACCOUNT_REQUIRED | REAL_ACCOUNT_BLOCKED (no input can authorize a real send) | EXECUTION_LOCK_DISABLED | INVALID_MARKET_DATA | INSUFFICIENT_HISTORY | NO_VALID_DECISION | RISK_REJECTED | REGISTRY_FULL | DUPLICATE_INTENT | ORDER_TICKET_MISSING | UNMATCHED_DEAL | UNKNOWN_EXECUTION_STATE | RECOVERY_NOT_SUPPORTED | account demo=%s | release lock=%s",
+               ((AccountInfoInteger(ACCOUNT_TRADE_MODE) == (long)ACCOUNT_TRADE_MODE_DEMO) ? "yes" : "no"),
+               InpExecReleaseLock ? "ON" : "OFF");
    return INIT_SUCCEEDED;
 }
 
@@ -1381,7 +1433,32 @@ void OnTick()
    if(!g_warm)
    {
       CMarketData *w = g_data.Frame(PERIOD_M5);
-      if(w != NULL && w.IsReady()) WarmUp(w);
+      if(w == NULL || !w.IsReady())
+      {
+         g_data_wait++;
+         if(g_data_wait == 1)
+            PrintFormat("[DATA] INSUFFICIENT_HISTORY | M5 bars=%d | the pipeline stays idle until the configured warm-up window is available (no trade, no guess)",
+                        (w != NULL) ? w.Count() : 0);
+      }
+      if(w != NULL && w.IsReady())
+      {
+         WarmUp(w);
+         // سطر جديد: مجموعة [DATA] مرة واحدة بعد أول تحميل ناجح (لا يتكرر).
+         CMarketData *fd1  = g_data.Frame(PERIOD_D1);
+         CMarketData *fh4  = g_data.Frame(PERIOD_H4);
+         CMarketData *fh1  = g_data.Frame(PERIOD_H1);
+         CMarketData *fm15 = g_data.Frame(PERIOD_M15);
+         PrintFormat("[DATA] %s | bars: D1=%d H4=%d H1=%d M15=%d M5=%d | last closed M5=%s | all ready=%s | ATR(%d) ready=%s | source=closed bars only (shift 1), no future leakage",
+                     _Symbol,
+                     (fd1  != NULL) ? fd1.Count()  : 0,
+                     (fh4  != NULL) ? fh4.Count()  : 0,
+                     (fh1  != NULL) ? fh1.Count()  : 0,
+                     (fm15 != NULL) ? fm15.Count() : 0,
+                     w.Count(),
+                     TimeToString(w.LastClosedTime(), TIME_DATE|TIME_MINUTES),
+                     g_data.AllReady() ? "yes" : "no",
+                     InpAtrPeriod, g_atr.IsReady() ? "yes" : "no");
+      }
    }
 
    if(nb > 0 && g_warm)
@@ -1391,7 +1468,20 @@ void OnTick()
       for(int s = nb - 1; s >= 0; s--)  // الأقدم أولاً (يغطي الشموع الفائتة)
       {
          MqlRates r;
-         if(m5 == NULL || !m5.Bar(s, r)) continue;
+         if(m5 == NULL || !m5.Bar(s, r))
+         {
+            g_data_bad++;
+            if(g_data_bad <= 5) PrintFormat("[DATA] INVALID_MARKET_DATA | bar unreadable (shift %d) - skipped, nothing is traded on it", s);
+            continue;
+         }
+         if(!(r.close > 0.0) || !(r.high >= r.low))
+         {
+            g_data_bad++;
+            if(g_data_bad <= 5)
+               PrintFormat("[DATA] INVALID_MARKET_DATA | bar t=%s H=%.5f L=%.5f C=%.5f is not usable (zero/inverted price) - skipped, nothing is traded on it",
+                           TimeToString(r.time, TIME_DATE|TIME_MINUTES), r.high, r.low, r.close);
+            continue;
+         }
 
          ControlResult cr_dec;
          MarketEvent e;
@@ -1493,6 +1583,16 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
       g_txn_seen++;
       const ENUM_GBE_DEAL_RESULT dr = g_exec.OnDealFill(trans.order, trans.deal, trans.price, trans.volume);
       if(dr == GBE_DEAL_APPLIED) g_txn_applied++;
+      // سطر جديد: مجموعة [DEAL]. الصفقة الغريبة تُطبع أول 5 مرات فقط ثم تُعدّ بصمت.
+      if(dr != GBE_DEAL_NONE)
+         PrintFormat("[DEAL] order=%I64u | deal=%I64u | price=%.5f | volume=%.2f | result=%s | broker deal is the fill fact (retcode %u is not used for deals)",
+                     trans.order, trans.deal, trans.price, trans.volume, DealResultName(dr), result.retcode);
+      else if(g_deal_foreign < 5)
+      {
+         g_deal_foreign++;
+         PrintFormat("[DEAL] UNMATCHED_DEAL | order=%I64u | deal=%I64u | no reservation holds this order ticket (foreign, already released, or order=0) - ignored by design, counted",
+                     trans.order, trans.deal);
+      }
       return;
    }
    // إشعار أمر بلا retcode ليس إجابة: لا يغيّر أي حالة.
@@ -1511,8 +1611,30 @@ void OnDeinit(const int reason)
    g_probe_tick.Report();
    g_probe_data.Report();
    g_probe_bar.Report();
+   // سطر جديد: مجموعة [PERFORMANCE] — نفس أرقام [PROBE] بصيغة معدّل الشموع.
+   PrintFormat("[PERFORMANCE] new-bar path: calls=%I64u | avg=%.3f us | max=%I64u us | %.0f bars/s | tick path: calls=%I64u avg=%.3f us | data path: calls=%I64u avg=%.3f us",
+               g_probe_bar.Calls(), g_probe_bar.AvgUs(), g_probe_bar.Max(),
+               (g_probe_bar.AvgUs() > 0.0) ? (1000000.0 / g_probe_bar.AvgUs()) : 0.0,
+               g_probe_tick.Calls(), g_probe_tick.AvgUs(),
+               g_probe_data.Calls(), g_probe_data.AvgUs());
    PrintFormat("[STATE] ATR(M5,%d)=%.2f | market state=%d | bars=%I64d | events logged=%I64d | store failures=%I64d",
                InpAtrPeriod, g_atr.Value(), (int)g_sm.State(), g_bars_done, g_store.Count(), g_store_fail);
+   // سطران جديدان: مجموعتا [MARKET_STATE] و[LEVEL] (تشخيص فقط).
+   PrintFormat("[MARKET_STATE] state=%d | previous=%d | since=%s | dwell=%d bars | rules=%d | note=default rules are placeholders, not calibrated",
+               (int)g_sm.State(), (int)g_sm.Previous(),
+               (g_sm.Since() > 0) ? TimeToString(g_sm.Since(), TIME_DATE|TIME_MINUTES) : "n/a",
+               g_sm.DwellBars(), g_sm.RuleCount());
+   {
+      string lv = "";
+      for(int k = 0; k < GBE_NTF; k++)
+      {
+         if(!g_book.Enabled(k)) continue;
+         lv += StringFormat("%s%s=%s", (lv == "" ? "" : " "), TfShort(k),
+                            (g_book.LastTime(k) > 0) ? TimeToString(g_book.LastTime(k), TIME_DATE|TIME_MINUTES) : "n/a");
+      }
+      PrintFormat("[LEVEL] windows consumed (last bar per tf): %s | note=window high/low only, no projection",
+                  (lv == "") ? "none" : lv);
+   }
    if(g_detect)
    {
       PrintFormat("[BATTLE] attacks=%I64d | defenses=%I64d | breaks=%I64d | rejections=%I64d | active=%d | evicted=%I64d | event overflow=%I64d",
@@ -1599,6 +1721,10 @@ void OnDeinit(const int reason)
                   g_exec.DealApplied(), g_exec.DealDuplicate(), g_exec.DealRefused(),
                   g_exec.DealUnmatched(), g_exec.DealNoOrder(), g_exec.DealNoTicket(),
                   g_exec.DealNoVolume(), g_exec.Overfilled(), g_exec.OverfillVolume());
+      PrintFormat("[REGISTRY] capacity=%d | open=%d | reserved=%I64d | released=%I64d | full_refusals=%I64d | duplicate_identities=%I64d | peak=%I64d",
+                  g_exec.RegistryCapacity(), g_exec.RegistryOpen(), g_exec.RegistryReserved(),
+                  g_exec.RegistryReleased(), g_exec.RegistryFullRefusals(),
+                  g_exec.RegistryDuplicates(), g_exec.RegistryPeak());
    }
    if(g_exec_on && InpExecPersistState)
    {
@@ -1613,5 +1739,15 @@ void OnDeinit(const int reason)
          PrintFormat("[EXEC] restart state NOT saved (file=%s, err=%d)", InpExecStateFile, GetLastError());
    }
    ReplayRiskExecCheck();
+   // سطر جديد: مجموعة [RECON] — تشغيل الاستئناف بعد إعادة التشغيل غير مدعوم (R6 تصميم فقط).
+   {
+      Transaction lt;
+      lt.Reset();
+      const bool has_j = g_exec.JournalAt(0, lt);
+      PrintFormat("[RECON] store: start=%I64d now=%I64d (+%I64d this session) | exec journal=%d (cap %d) | exec bars=%I64d | last txn identity=%s | restart guard=ledger floor bar %I64d | recovery after restart: RECOVERY_NOT_SUPPORTED (R6 design only, no order or deal ids are persisted)",
+                  g_store_start, g_store.Count(), g_store.Count() - g_store_start,
+                  g_exec.JournalCount(), GBE_EXEC_JOURNAL_CAP, g_exec.Bars(),
+                  has_j ? GBE_Hex64(lt.identity) : "none", g_exec.LedgerFloorBar());
+   }
    g_store.Close();
 }
