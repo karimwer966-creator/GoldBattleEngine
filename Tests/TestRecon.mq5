@@ -473,8 +473,17 @@ void TestRealGatewayGuards()
    rg.Config(true, false, true, "XAUUSD", 12345);            // lock open, owner switch off
    CHECK(rg.Preflight(d) == GBE_EXEC_R_REAL_SEND_LOCKED);
 
+   rg.Config(true, true, false, "XAUUSD", 12345);           // demo-only cannot be overridden
+   CHECK(rg.Preflight(d) == GBE_EXEC_R_NOT_DEMO);
+
+   rg.Config(true, true, true, "XAUUSD_suffix", 12345);     // suffix/non-XAUUSD symbols refused
+   CHECK(rg.Preflight(d) == GBE_EXEC_R_SYMBOL_TRADE_DISABLED);
+
    rg.Config(true, true, true, "XAUUSD", 0);                 // magic 0 is a config error
    CHECK(rg.Preflight(d) == GBE_EXEC_R_NOT_CONFIGURED);
+
+   rg.Config(true, true, true, "XAUUSD", 12345);
+   CHECK(rg.Preflight(d) == GBE_EXEC_R_RECOVERY_NOT_SUPPORTED); // no broker-state restart recovery
 
    // Send() with the lock closed must fail before touching the terminal.
    OrderIntent in;
@@ -487,6 +496,11 @@ void TestRealGatewayGuards()
    GatewayAck ack;
    CHECK(!locked.Send(in, ack));
    CHECK(ack.reason == GBE_EXEC_R_REAL_SEND_LOCKED);
+
+   CRealGateway recovery_blocked;
+   recovery_blocked.Config(true, true, true, "XAUUSD", 12345);
+   CHECK(!recovery_blocked.Send(in, ack));
+   CHECK(ack.reason == GBE_EXEC_R_RECOVERY_NOT_SUPPORTED);
 }
 
 // ---------------- 9. fills are classified, timeouts are honest --------------

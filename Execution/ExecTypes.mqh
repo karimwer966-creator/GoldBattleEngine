@@ -13,11 +13,11 @@
 #include "../Intelligence/BattleCommon.mqh"
 #include "../Risk/RiskTypes.mqh"    // RiskResult is the only input (struct only, no engine)
 
-#define GBE_EXEC_LOGIC_VERSION 5
+#define GBE_EXEC_LOGIC_VERSION 6
 #define GBE_EXEC_MAX_EVIDENCE  8
 #define GBE_EXEC_JOURNAL_CAP   64     // fixed journal capacity (diagnostic ring)
 #define GBE_EXEC_LEDGER_CAP    128    // fixed idempotency ledger (protection, not diagnostic)
-#define GBE_EXEC_MAX_REASONS   21     // must stay above the highest GBE_EXEC_R_* value
+#define GBE_EXEC_MAX_REASONS   22     // must stay above the highest GBE_EXEC_R_* value
 #define GBE_EXEC_DEAL_CAP      16     // deal tickets remembered per intent (owned by the registry)
 
 // Append-only: printed in the log and asserted in tests.
@@ -65,7 +65,8 @@ enum ENUM_GBE_EXEC_REASON
    GBE_EXEC_R_UNKNOWN_OUTCOME         = 17,   // never retried
    GBE_EXEC_R_IDENTITY_REPLAY         = 18,   // bar/identity already processed (restart guard)
    GBE_EXEC_R_PREFLIGHT_FAILED        = 19,   // platform refused the order before sending (price/stops/volume/margin)
-   GBE_EXEC_R_REGISTRY_FULL           = 20    // no authority order slot left: refused BEFORE the gateway was called
+   GBE_EXEC_R_REGISTRY_FULL           = 20,   // no authority order slot left: refused BEFORE the gateway was called
+   GBE_EXEC_R_RECOVERY_NOT_SUPPORTED  = 21    // broker state cannot be authoritatively restored after restart
 };
 
 // Where one deal notification went. The EA counts a notification as "applied"
