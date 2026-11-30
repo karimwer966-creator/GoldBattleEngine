@@ -87,7 +87,26 @@ public:
       return true;
    }
 
-   // Optional margin calculation (only used when InpRiskMaxMarginPct > 0).
+   // Live quote for per-entry spread/margin validation. A missing, crossed, or
+   // zero quote is not replaced with the last cached spread.
+   bool CurrentQuote(const string symbol, const SymbolSpec &spec,
+                     double &bid, double &ask, double &spread_points) const
+   {
+      bid = 0.0; ask = 0.0; spread_points = -1.0;
+      if(symbol == "" || !spec.Ok()) return false;
+      MqlTick tick;
+      if(!SymbolInfoTick(symbol, tick)) return false;
+      const datetime server_now = TimeTradeServer();
+      if(tick.time <= 0 || server_now <= 0 || server_now < tick.time ||
+         (server_now - tick.time) > 60) return false;  // stale quote: fail closed after 60 seconds
+      if(!(tick.bid > 0.0) || !(tick.ask > 0.0) || tick.ask < tick.bid) return false;
+      bid = tick.bid;
+      ask = tick.ask;
+      spread_points = (ask - bid) / spec.point;
+      return (spread_points >= 0.0);
+   }
+
+   // Optional per-entry margin calculation (only used when InpRiskMaxMarginPct > 0).
    // Failure leaves out at 0.0 so the manager answers MARGIN_UNKNOWN.
    bool MarginRequired(const bool is_buy, const string symbol, const double volume,
                        const double price, double &out) const

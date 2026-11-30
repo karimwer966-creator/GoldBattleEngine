@@ -209,8 +209,9 @@ void TestRegistryReleaseRules()
    const int s_filled   = reg.Reserve(6, 0, 0, GBE_BUY, 0.10, GBE_GW_REAL, 5, TR0);
    const int s_ovf      = reg.Reserve(7, 0, 0, GBE_BUY, 0.10, GBE_GW_REAL, 6, TR0);
    const int s_under    = reg.Reserve(8, 0, 0, GBE_BUY, 0.10, GBE_GW_REAL, 7, TR0);
-   CHECK(s_pending >= 0 && s_under >= 0);
-   CHECK(reg.Count() == 8);
+   const int s_ack_only = reg.Reserve(9, 0, 0, GBE_BUY, 0.10, GBE_GW_REAL, 8, TR0);
+   CHECK(s_pending >= 0 && s_under >= 0 && s_ack_only >= 0);
+   CHECK(reg.Count() == 9);
 
    CHECK(!reg.Releasable(s_pending));                  // reserved, still live
    CHECK(reg.Release(s_pending) == false);
@@ -222,7 +223,7 @@ void TestRegistryReleaseRules()
    CHECK(!reg.Releasable(s_unknown));                  // an unknown outcome is unresolved
    CHECK(reg.Release(s_partial) == false);
    CHECK(reg.Release(s_unknown) == false);
-   CHECK(reg.Count() == 8);                            // asking never removes anything
+   CHECK(reg.Count() == 9);                            // asking never removes anything
 
    CHECK(reg.Get(s_rejected, e)); e.state = GBE_TXN_REJECTED; reg.Put(s_rejected, e);
    CHECK(reg.Get(s_expired, e));  e.state = GBE_TXN_EXPIRED;  reg.Put(s_expired, e);
@@ -233,6 +234,12 @@ void TestRegistryReleaseRules()
    e.state = GBE_TXN_FILLED; e.volume_from_deals = true; e.filled_volume = 0.10;
    reg.Put(s_filled, e);
    CHECK(reg.Releasable(s_filled));
+
+   CHECK(reg.Get(s_ack_only, e));
+   e.state = GBE_TXN_FILLED;                // OrderSend acknowledgement, no deal fact yet
+   e.volume_from_deals = false;
+   reg.Put(s_ack_only, e);
+   CHECK(!reg.Releasable(s_ack_only));
 
    CHECK(reg.Get(s_ovf, e));
    e.state = GBE_TXN_FILLED; e.volume_from_deals = true; e.filled_volume = 0.10;
@@ -245,14 +252,15 @@ void TestRegistryReleaseRules()
    reg.Put(s_under, e);
    CHECK(!reg.Releasable(s_under));                    // filled != requested
 
-   CHECK(reg.ReleaseTerminal() == 3);                  // exactly REJECTED, EXPIRED, full FILLED
-   CHECK(reg.Count() == 5);                            // PENDING, PARTIAL, UNKNOWN, overflowed, under-filled
+   CHECK(reg.ReleaseTerminal() == 3);                  // exactly REJECTED, EXPIRED, deal-confirmed FILLED
+   CHECK(reg.Count() == 6);                            // unresolved entries and acknowledgement-only FILLED stay held
    CHECK(reg.Released() == 3);
    CHECK(reg.FindByIdentity(1) >= 0);                  // PENDING held
    CHECK(reg.FindByIdentity(2) >= 0);                  // PARTIAL held
    CHECK(reg.FindByIdentity(3) >= 0);                  // UNKNOWN held
    CHECK(reg.FindByIdentity(7) >= 0);                  // overflowed FILLED held
    CHECK(reg.FindByIdentity(8) >= 0);                  // under-filled FILLED held
+   CHECK(reg.FindByIdentity(9) >= 0);                  // acknowledgement without deal fact held
 }
 
 // ---------------- 3. overflow: refuse, never overwrite ---------------------

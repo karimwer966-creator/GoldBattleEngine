@@ -54,6 +54,7 @@ void MkReq(RiskRequest &q, const bool cand = true, const ENUM_GBE_DECISION dir =
    q.tf = tf;
    q.kind = kind;
    q.price = price;
+   q.level_price = price;
    q.bar_time = (t == 0) ? TR0 : t;
    q.story_first_id = 101;
    q.story_last_id = 109;
@@ -627,7 +628,56 @@ void TestRiskNormalize()
    CHECK(!CRiskManager::NormalizeVolume(0.25, s2, out));
 }
 
-// ---------------- 14. optional cumulative exposure budget ----------------
+// ---------------- 14. live spread gate ----------------
+void TestRiskSpread()
+{
+   Print("-- Risk: configured spread gate rejects unknown or excessive quotes");
+   SymbolSpec s;
+   MkSpec(s);
+   RiskRequest q;
+   MkReq(q);
+   RiskParams p;
+   AccountSnapshot a;
+   MkParams(p);
+   MkAcct(a);
+
+   p.max_spread_points = 21.0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);            // exactly within configured ceiling
+   p.max_spread_points = 19.0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_SPREAD_OVER);  // current synthetic spread is 20
+   s.spread_points = -1.0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_SPREAD_UNKNOWN);
+
+   // Explicitly disabled for offline legacy/unit fixtures.
+   p.max_spread_points = 0.0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);
+}
+
+// ---------------- 15. minimum reward/risk ----------------
+void TestRiskMinRR()
+{
+   Print("-- Risk: configured minimum reward/risk requires a target and exact ratio");
+   SymbolSpec s;
+   MkSpec(s);
+   RiskRequest q;
+   MkReq(q);
+   RiskParams p;
+   AccountSnapshot a;
+   MkParams(p, true, 0.10, 100, 200);
+   MkAcct(a);
+
+   p.min_rr = 2.0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);            // boundary
+   p.min_rr = 2.01;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_MIN_RR);
+   p.min_rr = 1.0;
+   p.tp_points = 0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_MIN_RR);        // target required when gate is on
+   p.min_rr = 0.0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);            // explicit disable for offline tests
+}
+
+// ---------------- 16. optional cumulative exposure budget ----------------
 void TestRiskExposure()
 {
    Print("-- Risk: cumulative exposure gate is optional and fails closed");
@@ -680,6 +730,8 @@ void OnStart()
    TestRiskProvenance();
    TestRiskDeterminism();
    TestRiskNormalize();
+   TestRiskSpread();
+   TestRiskMinRR();
    TestRiskExposure();
    GBE_Summary();
 }

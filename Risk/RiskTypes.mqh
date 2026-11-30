@@ -17,11 +17,12 @@
 
 // Raised whenever Risk changes its RESULTS (not its logs).
 // 1 = first version.
-// 2 = v1.20.4: the account snapshot is refreshed live before every evaluation
-//     (InpRiskLiveSnapshot), so the positions gate sees real positions.
-#define GBE_RISK_LOGIC_VERSION   2
+// 2 = v1.20.4: live account snapshot option.
+// 3 = configured live spread boundary in risk evaluation.
+// 4 = enforce minimum configured take-profit / stop-distance ratio.
+#define GBE_RISK_LOGIC_VERSION   4
 #define GBE_RISK_MAX_EVIDENCE    8      // capacity, not a tunable
-#define GBE_RISK_MAX_REASONS    19      // number of ENUM_GBE_RISK_REASON values
+#define GBE_RISK_MAX_REASONS    22     // number of ENUM_GBE_RISK_REASON values
 #define GBE_RISK_REG_CAP        16      // duplicate-level registry capacity (fixed)
 
 // Append-only: these numbers are printed in the log and in tests.
@@ -46,7 +47,10 @@ enum ENUM_GBE_RISK_REASON
    GBE_RISK_R_MARGIN_UNKNOWN   = 15,  // margin check on, margin required unknown
    GBE_RISK_R_MARGIN_OVER      = 16,
    GBE_RISK_R_EXPOSURE_OVER    = 17,  // optional cumulative budget exceeded
-   GBE_RISK_R_EXPOSURE_UNKNOWN = 18   // optional gate on, open exposure unknown
+   GBE_RISK_R_EXPOSURE_UNKNOWN = 18,  // optional gate on, open exposure unknown
+   GBE_RISK_R_SPREAD_UNKNOWN   = 19,  // configured spread gate, quote unavailable
+   GBE_RISK_R_SPREAD_OVER      = 20,  // current spread exceeds configured maximum
+   GBE_RISK_R_MIN_RR           = 21   // configured minimum reward/risk not met
 };
 
 // Everything the risk maths needs from the symbol. Filled by CRiskAdapter
@@ -63,7 +67,7 @@ struct SymbolSpec
    int    digits;         // SYMBOL_DIGITS
    int    stops_level;    // SYMBOL_TRADE_STOPS_LEVEL (points)
    int    freeze_level;   // SYMBOL_TRADE_FREEZE_LEVEL (points, diagnostic)
-   double spread_points;  // SYMBOL_SPREAD (points, diagnostic only)
+   double spread_points;  // refreshed bid/ask spread for gating; symbol property otherwise
    bool   valid;
 
    void Reset()
@@ -112,7 +116,8 @@ struct RiskRequest
    ENUM_GBE_DECISION direction;    // GBE_BUY / GBE_SELL only
    ENUM_TIMEFRAMES   tf;
    int               kind;         // GBE_LEVEL_RESISTANCE / GBE_LEVEL_SUPPORT
-   double            price;
+   double            price;        // executable entry estimate
+   double            level_price;  // source battle level, retained for duplicate detection
    datetime          bar_time;
    ulong             story_first_id;
    ulong             story_last_id;
@@ -126,6 +131,7 @@ struct RiskRequest
       tf = PERIOD_CURRENT;
       kind = 0;
       price = 0.0;
+      level_price = 0.0;
       bar_time = 0;
       story_first_id = 0;
       story_last_id = 0;
@@ -146,6 +152,8 @@ struct RiskParams
    double max_open_risk_money; // 0 = gate off; else cumulative budget
    int    max_positions;    // > 0 required
    double max_margin_pct;   // 0 = margin check off; (0,1] otherwise
+   double max_spread_points; // 0 = spread check off; DEMO execution must configure > 0
+   double min_rr;            // 0 = RR gate off; DEMO execution must configure > 0
    int    dup_window_bars;  // 0 = duplicate filter off
    int    cooldown_bars;    // 0 = no cooldown
 
@@ -159,6 +167,8 @@ struct RiskParams
       max_open_risk_money = 0.0;
       max_positions = 0;
       max_margin_pct = 0.0;
+      max_spread_points = 0.0;
+      min_rr = 0.0;
       dup_window_bars = 0;
       cooldown_bars = 0;
    }
@@ -174,6 +184,8 @@ struct RiskParams
       if(!(max_open_risk_money >= 0.0)) return false;
       if(!(max_positions >= 0))    return false;
       if(!(max_margin_pct >= 0.0) || max_margin_pct > 1.0) return false;
+      if(!(max_spread_points >= 0.0)) return false;
+      if(!(min_rr >= 0.0)) return false;
       if(!(dup_window_bars >= 0))  return false;
       if(!(cooldown_bars >= 0))    return false;
       return true;
@@ -190,6 +202,7 @@ struct RiskResult
    ENUM_TIMEFRAMES   tf;
    int               kind;
    double            price;
+   double            level_price;
    double            volume;
    double            sl_price;
    double            tp_price;
@@ -210,6 +223,7 @@ struct RiskResult
       tf = PERIOD_CURRENT;
       kind = 0;
       price = 0.0;
+      level_price = 0.0;
       volume = 0.0;
       sl_price = 0.0;
       tp_price = 0.0;

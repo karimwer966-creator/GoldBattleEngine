@@ -248,6 +248,9 @@ public:
       if(st == GBE_TXN_FILLED)
       {
          if(m_e[i].deal_overflow) return false;                  // volume not fully attributed
+         // A real-gateway acknowledgement is not proof that deal callbacks were
+         // reconciled. Keep the slot until broker deal volume confirms completion.
+         if(m_e[i].gw_kind == GBE_GW_REAL && !m_e[i].volume_from_deals) return false;
          if(m_e[i].volume_from_deals && !(m_e[i].filled_volume + 1e-8 >= m_e[i].volume)) return false;
          return true;
       }
