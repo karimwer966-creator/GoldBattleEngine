@@ -4,7 +4,7 @@
 //| talks to the terminal.                                           |
 //|                                                                  |
 //| Everything here is a read (symbol specification, account          |
-//| snapshot, position count) plus one optional calculation call      |
+//| snapshot, positions and deal history) plus optional calculations  |
 //| (OrderCalcMargin). No order is sent, no chart object, no file.     |
 //|                                                                  |
 //| The manager never sees this class: the caller loads the three     |
@@ -54,14 +54,68 @@ public:
       acct.balance       = AccountInfoDouble(ACCOUNT_BALANCE);
       acct.margin_free   = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
       acct.open_positions = PositionsTotal();
-      acct.server_time   = TimeCurrent();
-      return (acct.equity > 0.0);
+      acct.server_time   = TimeTradeServer();
+      return (acct.equity > 0.0 && acct.balance >= 0.0 && acct.margin_free >= 0.0 &&
+              MathIsValidNumber(acct.equity) && MathIsValidNumber(acct.balance) &&
+              MathIsValidNumber(acct.margin_free) && acct.server_time > 0);
    }
 
-   bool LoadAccountWithRisk(AccountSnapshot &acct, const string symbol, const SymbolSpec &spec) const
+   bool LoadDailyLoss(AccountSnapshot &acct) const
+   {
+      acct.daily_loss_money = 0.0;
+      acct.daily_loss_valid = false;
+      const datetime now = TimeTradeServer();
+      if(now <= 0) return false;
+      MqlDateTime day;
+      if(!TimeToStruct(now, day)) return false;
+      day.hour = 0; day.min = 0; day.sec = 0;
+      const datetime day_start = StructToTime(day);
+      if(day_start <= 0 || day_start > now || !HistorySelect(day_start, now)) return false;
+
+      double day_net = 0.0;
+      const int deals = HistoryDealsTotal();
+      for(int i = 0; i < deals; i++)
+      {
+         const ulong ticket = HistoryDealGetTicket(i);
+         if(ticket == 0) return false;
+         const double cash = HistoryDealGetDouble(ticket, DEAL_PROFIT)
+                             + HistoryDealGetDouble(ticket, DEAL_COMMISSION)
+                             + HistoryDealGetDouble(ticket, DEAL_SWAP)
+                             + HistoryDealGetDouble(ticket, DEAL_FEE);
+         if(!MathIsValidNumber(cash)) return false;
+         const ENUM_DEAL_TYPE type = (ENUM_DEAL_TYPE)HistoryDealGetInteger(ticket, DEAL_TYPE);
+         if(type == DEAL_TYPE_BUY || type == DEAL_TYPE_SELL) day_net += cash;
+         else if(cash < 0.0) day_net += cash;  // include fees, but never let deposits mask losses
+      }
+      if(!MathIsValidNumber(day_net) || !MathIsValidNumber(acct.balance) ||
+         !MathIsValidNumber(acct.equity)) return false;
+
+      // Daily net P/L = today's closed deal cash flows + current floating P/L
+      // on positions opened today. For overnight positions, count losses but
+      // ignore gains: prior unrealized gains must not mask today's losses.
+      const int positions = PositionsTotal();
+      for(int i = 0; i < positions; i++)
+      {
+         const ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket)) return false;
+         const datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
+         const double floating = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+         if(opened <= 0 || !MathIsValidNumber(floating)) return false;
+         if(opened >= day_start) day_net += floating;
+         else if(floating < 0.0) day_net += floating;  // conservative overnight drawdown treatment
+      }
+      if(!MathIsValidNumber(day_net)) return false;
+      acct.daily_loss_money = MathMax(0.0, -day_net);
+      acct.daily_loss_valid = MathIsValidNumber(acct.daily_loss_money);
+      return acct.daily_loss_valid;
+   }
+
+   bool LoadAccountWithRisk(AccountSnapshot &acct, const string symbol, const SymbolSpec &spec,
+                            const bool require_daily_loss = false) const
    {
       if(!LoadAccount(acct)) return false;
       if(!spec.Ok())         return false;
+      if(require_daily_loss) LoadDailyLoss(acct); // manager rejects with DAILY_LOSS_UNKNOWN if unavailable
 
       double total = 0.0;
       int    unknown = 0;

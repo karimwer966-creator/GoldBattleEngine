@@ -87,6 +87,7 @@ private:
       MixU((ulong)(long)MathRound(m_p.max_margin_pct * 1000000.0));
       MixU((ulong)(long)MathRound(m_p.max_spread_points * 1000.0));
       MixU((ulong)(long)MathRound(m_p.min_rr * 1000000.0));
+      MixU((ulong)(long)MathRound(m_p.max_daily_loss_money * 100.0));
       MixU((ulong)(uint)m_p.dup_window_bars);
       MixU((ulong)(uint)m_p.cooldown_bars);
    }
@@ -237,6 +238,13 @@ public:
       // 5..6: the environment must be usable
       if(!spec.Ok())                         { EndBar(GBE_RISK_R_BAD_SPEC); return; }
       if(!(acct.equity > 0.0))               { EndBar(GBE_RISK_R_ACCOUNT_INVALID); return; }
+      if(m_p.max_daily_loss_money > 0.0)
+      {
+         if(!acct.daily_loss_valid || !(acct.daily_loss_money >= 0.0))
+                                             { EndBar(GBE_RISK_R_DAILY_LOSS_UNKNOWN); return; }
+         if(acct.daily_loss_money >= m_p.max_daily_loss_money)
+                                             { EndBar(GBE_RISK_R_DAILY_LOSS_LIMIT); return; }
+      }
       // A configured spread gate requires a current, usable quote on this bar.
       if(m_p.max_spread_points > 0.0)
       {

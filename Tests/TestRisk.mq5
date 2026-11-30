@@ -41,6 +41,8 @@ void MkAcct(AccountSnapshot &a, const double equity = 10000.0, const int pos = 0
    a.margin_free = equity;
    a.margin_required = margin;
    a.open_positions = pos;
+   a.daily_loss_money = 0.0;
+   a.daily_loss_valid = true;
    a.server_time = TR0;
 }
 
@@ -161,6 +163,7 @@ void TestRiskInert()
    MkParams(bad); bad.max_positions = -1;      CHECK(!b.Init(bad));
    MkParams(bad); bad.max_margin_pct = 1.5;    CHECK(!b.Init(bad));
    MkParams(bad); bad.max_margin_pct = -0.1;   CHECK(!b.Init(bad));
+   MkParams(bad); bad.max_daily_loss_money = -1.0; CHECK(!b.Init(bad));
    MkParams(bad); bad.dup_window_bars = -1;    CHECK(!b.Init(bad));
    MkParams(bad); bad.cooldown_bars = -1;      CHECK(!b.Init(bad));
    MkParams(bad); bad.max_margin_pct = 1.0;    CHECK(b.Init(bad));   // 1.0 is the inclusive bound
@@ -685,7 +688,32 @@ void TestRiskMinRR()
    CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);            // explicit disable for offline tests
 }
 
-// ---------------- 16. optional cumulative exposure budget ----------------
+// ---------------- 16. daily loss protection ----------------
+void TestRiskDailyLoss()
+{
+   Print("-- Risk: daily loss cap blocks at the limit and fails closed without a snapshot");
+   SymbolSpec s;
+   MkSpec(s);
+   RiskRequest q;
+   MkReq(q);
+   RiskParams p;
+   AccountSnapshot a;
+   MkParams(p);
+   MkAcct(a);
+
+   p.max_daily_loss_money = 100.0;
+   a.daily_loss_money = 99.99;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);
+   a.daily_loss_money = 100.0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_DAILY_LOSS_LIMIT);
+   a.daily_loss_valid = false;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_DAILY_LOSS_UNKNOWN);
+
+   p.max_daily_loss_money = 0.0;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);       // disabled only for offline fixtures
+}
+
+// ---------------- 17. optional cumulative exposure budget ----------------
 void TestRiskExposure()
 {
    Print("-- Risk: cumulative exposure gate is optional and fails closed");
@@ -740,6 +768,7 @@ void OnStart()
    TestRiskNormalize();
    TestRiskSpread();
    TestRiskMinRR();
+   TestRiskDailyLoss();
    TestRiskExposure();
    GBE_Summary();
 }

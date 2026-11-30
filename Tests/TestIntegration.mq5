@@ -468,10 +468,30 @@ void TestIntegrationConfirmedBuy()
    CHECK(exec.RegistryFullRefusals() == 0);
 }
 
+void TestClosedBarDataValidation()
+{
+   Print("-- Integration: incomplete or malformed closed bars are rejected");
+   MqlRates r;
+   ZeroMemory(r);
+   CHECK(!GBE_ValidClosedRatesBar(r));
+   r.time = TI0 + 300;
+   r.open = 2000.0;
+   r.high = 2002.0;
+   r.low = 1998.0;
+   r.close = 2001.0;
+   CHECK(GBE_ValidClosedRatesBar(r));
+   r.high = 2000.5;
+   CHECK(!GBE_ValidClosedRatesBar(r));          // high below close
+   r.high = 2002.0;
+   r.low = 2000.5;
+   CHECK(!GBE_ValidClosedRatesBar(r));          // low above open
+}
+
 void OnStart()
 {
    g_tests_run = 0;
    g_tests_failed = 0;
+   TestClosedBarDataValidation();
    TestChainHappyPath();
    TestChainDeterminism();
    TestChainRiskClosed();

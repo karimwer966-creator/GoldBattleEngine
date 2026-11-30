@@ -1,6 +1,6 @@
 #property copyright "GoldBattleEngine"
 #property version   "1.20"
-// v1.20 (phase 6): قرار ← مخاطرة ← تنفيذ على الشمعة المغلقة.
+// v1.20 (phase 7): decision, risk gates, and execution lifecycle verification.
 // الإرسال الحقيقي ممكن على حساب تجريبي فقط، ويحتاج ثلاثة مفاتيح معاً:
 //   InpExecMode=AUTO + InpExecReleaseLock=true + InpExecAllowRealSend=true
 // مع InpExecDemoOnly=true (افتراضي) يُرفض أي حساب حقيقي برمز NOT_DEMO.
@@ -111,6 +111,7 @@ input int                InpRiskMaxPositions    = 0;       // أقصى عدد م
 input double             InpRiskMaxMarginPct    = 0.0;     // 0 = فحص حدّ الهامش مطفأ، وإلا (0,1]
 input double             InpRiskMaxSpreadPoints = 0.0;     // 0 = مطفأ؛ إرسال DEMO الحقيقي يشترط حداً صريحاً > 0
 input double             InpRiskMinRR           = 0.0;     // 0 = مطفأ؛ إرسال DEMO الحقيقي يشترط نسبة موجبة صريحة
+input double             InpRiskMaxDailyLossMoney = 0.0;    // سقف خسارة يومية؛ 0 = مطفأ، DEMO الحقيقي يشترط قيمة موجبة
 input int                InpRiskDupBars         = 0;       // نافذة منع تكرار المستوى (0 = مطفأة)
 input int                InpRiskCooldownBars    = 0;       // تهدئة بين القبولات (0 = مطفأة)
 input bool               InpRiskLogEveryBar     = false;   // سطر تشخيصي لكل شمعة
@@ -194,6 +195,7 @@ long   g_acct_fail     = 0;    // مرات تعذّرت قراءة اللقطة 
 long   g_acct_same     = 0;    // مرات كانت اللقطة مطابقة للسابقة
 long   g_data_bad      = 0;    // شموع غير قابلة للاستخدام (INVALID_MARKET_DATA)
 long   g_data_wait     = 0;    // مرات انتظار التاريخ (INSUFFICIENT_HISTORY)
+bool   g_data_exec_block_noted = false;
 long   g_bars_done  = 0;       // شموع M5 المعالجة بعد الـ warm-up
 long   g_store_fail = 0;
 bool   g_store_exec_block_noted = false;
@@ -269,6 +271,20 @@ string DecName(const ENUM_GBE_DECISION d)
    if(d == GBE_BUY)  return "BUY";
    if(d == GBE_SELL) return "SELL";
    return "WATCH";
+}
+
+string MarketStateName(const MARKET_STATE state)
+{
+   switch(state)
+   {
+      case STATE_BALANCE:             return "BALANCE";
+      case STATE_TESTING:             return "TESTING";
+      case STATE_REJECTION:           return "REJECTION";
+      case STATE_BULLISH_IMBALANCE:   return "BULLISH_IMBALANCE";
+      case STATE_BEARISH_IMBALANCE:   return "BEARISH_IMBALANCE";
+      case STATE_RETRACEMENT:         return "RETRACEMENT";
+   }
+   return "UNKNOWN";
 }
 
 string DecReasonName(const int r)
@@ -419,7 +435,18 @@ void WarmUp(CMarketData *m5)
    const int n = m5.Count();
    for(int s = n - 1; s >= 0; s--)
    {
-      if(!m5.Bar(s, r)) continue;
+      if(!m5.Bar(s, r))
+      {
+         g_data_bad++;
+         if(g_data_bad <= 5) PrintFormat("[DATA] INVALID_MARKET_DATA | warm-up bar unreadable (shift %d); execution will remain blocked", s);
+         continue;
+      }
+      if(!GBE_ValidClosedRatesBar(r))
+      {
+         g_data_bad++;
+         if(g_data_bad <= 5) PrintFormat("[DATA] INVALID_MARKET_DATA | warm-up OHLC invalid (shift %d); execution will remain blocked", s);
+         continue;
+      }
       const int ne = Detect(r, scratch);
       for(int j = 0; j < ne; j++) g_sm.Process(g_out[j]);
       g_sm.OnBarClose(r.time);
@@ -752,6 +779,8 @@ string RiskReasonName(const int r)
       case GBE_RISK_R_SPREAD_OVER:      return "SPREAD_OVER";
       case GBE_RISK_R_MIN_RR:           return "MIN_RR";
       case GBE_RISK_R_BAD_PRICE:        return "BAD_PRICE";
+      case GBE_RISK_R_DAILY_LOSS_UNKNOWN: return "DAILY_LOSS_UNKNOWN";
+      case GBE_RISK_R_DAILY_LOSS_LIMIT:   return "DAILY_LOSS_LIMIT";
    }
    return "?";
 }
@@ -781,6 +810,7 @@ string ExecReasonName(const int r)
       case GBE_EXEC_R_IDENTITY_REPLAY:         return "IDENTITY_REPLAY";
       case GBE_EXEC_R_PREFLIGHT_FAILED:        return "PREFLIGHT_FAILED";
       case GBE_EXEC_R_REGISTRY_FULL:           return "REGISTRY_FULL";
+      case GBE_EXEC_R_RECOVERY_NOT_SUPPORTED:  return "RECOVERY_NOT_SUPPORTED";
    }
    return "?";
 }
@@ -843,6 +873,7 @@ void FillRiskParams(RiskParams &p)
    p.max_margin_pct      = InpRiskMaxMarginPct;
    p.max_spread_points    = InpRiskMaxSpreadPoints;
    p.min_rr               = InpRiskMinRR;
+   p.max_daily_loss_money = InpRiskMaxDailyLossMoney;
    p.dup_window_bars     = InpRiskDupBars;
    p.cooldown_bars       = InpRiskCooldownBars;
 }
@@ -862,6 +893,7 @@ ulong RiskFingerprint()
    f.AddDouble("margin_pct", InpRiskMaxMarginPct);
    f.AddDouble("max_spread_points", InpRiskMaxSpreadPoints);
    f.AddDouble("min_rr", InpRiskMinRR);
+   f.AddDouble("max_daily_loss_money", InpRiskMaxDailyLossMoney);
    f.AddInt("dup", InpRiskDupBars);
    f.AddInt("cooldown", InpRiskCooldownBars);
    // v1.20.4: يحدّد أي لقطة يُقيَّم عليها (حيّة أم لقطة التهيئة) ⇒ يدخل البصمة.
@@ -973,6 +1005,8 @@ bool SameSnapshot(const AccountSnapshot &a, const AccountSnapshot &b)
 {
    return a.open_positions == b.open_positions &&
           a.open_risk_unknown == b.open_risk_unknown &&
+          a.daily_loss_valid == b.daily_loss_valid &&
+          MathAbs(a.daily_loss_money - b.daily_loss_money) < 0.005 &&
           MathAbs(a.equity - b.equity) < 0.005 &&
           MathAbs(a.balance - b.balance) < 0.005 &&
           MathAbs(a.margin_free - b.margin_free) < 0.005 &&
@@ -984,7 +1018,8 @@ bool RefreshAccountSnapshot()
    if(!InpRiskLiveSnapshot) return true;
    if(MQLInfoInteger(MQL_TESTER)) return true;     // التيستر: لقطة التهيئة
    AccountSnapshot fresh;
-   if(!g_risk_adapter.LoadAccountWithRisk(fresh, _Symbol, g_spec))
+   if(!g_risk_adapter.LoadAccountWithRisk(fresh, _Symbol, g_spec,
+                                         g_rp.max_daily_loss_money > 0.0))
    {
       g_acct_fail++;
       if(g_acct_fail <= 5)
@@ -992,12 +1027,27 @@ bool RefreshAccountSnapshot()
                      GetLastError());
       return false;
    }
-   if(SameSnapshot(fresh, g_acct)) { g_acct_same++; return true; }
+   const datetime server_now = TimeTradeServer();
+   if(server_now <= 0 || fresh.server_time <= 0 || fresh.server_time > server_now ||
+      (server_now - fresh.server_time) > 60)
+   {
+      g_acct_fail++;
+      if(g_acct_fail <= 5)
+         Print("[RISK] account snapshot stale or incomplete - new entries fail closed on this bar");
+      return false;
+   }
+   if(SameSnapshot(fresh, g_acct))
+   {
+      g_acct.server_time = fresh.server_time;
+      g_acct_same++;
+      return true;
+   }
    g_acct = fresh;
    g_acct_refresh++;
-   PrintFormat("[RISK] account snapshot refreshed (live) | equity=%.2f balance=%.2f free_margin=%.2f positions=%d open_risk=%.2f unknown_stops=%d | refreshes=%I64d",
+   PrintFormat("[RISK] account snapshot refreshed (live) | equity=%.2f balance=%.2f free_margin=%.2f positions=%d open_risk=%.2f unknown_stops=%d daily_loss=%.2f daily_valid=%s | refreshes=%I64d",
                g_acct.equity, g_acct.balance, g_acct.margin_free, g_acct.open_positions,
-               g_acct.open_risk_money, g_acct.open_risk_unknown, g_acct_refresh);
+               g_acct.open_risk_money, g_acct.open_risk_unknown, g_acct.daily_loss_money,
+               g_acct.daily_loss_valid ? "yes" : "no", g_acct_refresh);
    return true;
 }
 void ReplayRiskExecCheck()
@@ -1167,10 +1217,11 @@ int OnInit()
       const long mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
       const long login = AccountInfoInteger(ACCOUNT_LOGIN);
       const string server = AccountInfoString(ACCOUNT_SERVER);
-      if(mode != (long)ACCOUNT_TRADE_MODE_DEMO || login <= 0 || server == "")
+      if(mode != (long)ACCOUNT_TRADE_MODE_DEMO || login <= 0 ||
+         server != GBE_REQUIRED_DEMO_SERVER || _Symbol != "XAUUSD")
       {
-         PrintFormat("[SAFETY] execution blocked at init | reason=DEMO_IDENTITY_UNVERIFIED | mode=%I64d login=%I64d server=%s",
-                     mode, login, server);
+         PrintFormat("[SAFETY] execution blocked at init | reason=DEMO_IDENTITY_UNVERIFIED | mode=%I64d login=%I64d server=%s symbol=%s | required server=%s symbol=XAUUSD",
+                     mode, login, server, _Symbol, GBE_REQUIRED_DEMO_SERVER);
          return INIT_FAILED;
       }
       if(!(bool)TerminalInfoInteger(TERMINAL_CONNECTED) ||
@@ -1181,6 +1232,10 @@ int OnInit()
          Print("[SAFETY] execution blocked at init | reason=TRADING_PERMISSION_UNAVAILABLE");
          return INIT_FAILED;
       }
+      // ExecState persists only an idempotency floor, not live order/deal state.
+      // Until broker reconciliation is durable, every requested real session fails closed.
+      Print("[SAFETY] execution blocked at init | reason=RECOVERY_NOT_SUPPORTED | live orders/deals cannot be restored authoritatively after restart");
+      return INIT_FAILED;
    }
 
    // وضع التنفيذ يجب أن يسمح بالتنفيذ أصلاً.
@@ -1224,7 +1279,7 @@ int OnInit()
    g_ctrl_fed = 0; g_ctrl_flips = 0; g_ctrl_prev = GBE_CONTROL_CONTESTED;
    g_fp_story = 0; g_story_fed = 0; g_fp_dec = 0; g_fp_risk = 0; g_fp_exec = 0; g_sym_hash = 0; g_txn_seen = 0; g_txn_applied = 0;
    g_deal_foreign = 0;
-   g_data_bad = 0; g_data_wait = 0;
+   g_data_bad = 0; g_data_wait = 0; g_data_exec_block_noted = false;
    g_acct_refresh = 0; g_acct_fail = 0; g_acct_same = 0;
 
    if(!g_events.Init(512))                            return INIT_FAILED;
@@ -1317,6 +1372,11 @@ int OnInit()
          Print("GoldBattleEngine: طبقة القرار تحتاج InpStory=true (مصدرها القصة)");
          return INIT_PARAMETERS_INCORRECT;
       }
+      if(!g_ctrl_on)
+      {
+         Print("GoldBattleEngine: طبقة القرار تحتاج InpControl=true؛ تمرير نتيجة Control فارغة ممنوع");
+         return INIT_PARAMETERS_INCORRECT;
+      }
       DecisionParams dp;
       FillDecisionParams(dp);
       if(!g_decision.Init(dp))
@@ -1346,10 +1406,16 @@ int OnInit()
          Print("GoldBattleEngine: مواصفات الرمز غير قابلة للاستخدام (point/tick/step أو tick_value معدوم). لا مخاطرة بلا مواصفات.");
          return INIT_PARAMETERS_INCORRECT;
       }
-      if(!g_risk_adapter.LoadAccountWithRisk(g_acct, _Symbol, g_spec))
+      if(!g_risk_adapter.LoadAccountWithRisk(g_acct, _Symbol, g_spec,
+                                             g_rp.max_daily_loss_money > 0.0))
       {
          Print("GoldBattleEngine: لقطة الحساب غير صالحة عند التهيئة");
          return INIT_PARAMETERS_INCORRECT;
+      }
+      if(g_rp.max_daily_loss_money > 0.0 && !g_acct.daily_loss_valid)
+      {
+         Print("GoldBattleEngine: لا يمكن إثبات صافي خسارة اليوم من سجل الوسيط؛ سقف الخسارة اليومية fail-closed");
+         return INIT_FAILED;
       }
       g_sym_hash = SymbolHash();
       g_fp_risk  = RiskFingerprint();
@@ -1372,12 +1438,14 @@ int OnInit()
          if(!InpLogEvents || InpExecMaxOpen <= 0 || InpExecTimeoutBars <= 0 ||
             InpRiskVolumeLots <= 0.0 || InpRiskSlPoints <= 0 || InpRiskTpPoints <= 0 ||
             InpRiskMaxRiskMoney <= 0.0 || InpRiskMaxPositions <= 0 ||
-            InpRiskMaxSpreadPoints <= 0.0 || InpRiskMinRR <= 0.0 ||
+            InpRiskMaxMarginPct <= 0.0 || InpRiskMaxSpreadPoints <= 0.0 ||
+            InpRiskMinRR <= 0.0 || InpRiskMaxDailyLossMoney <= 0.0 ||
             InpRiskDupBars <= 0 || InpExecDedupBars <= 0 ||
             InpRiskMaxPositions != 1 || InpExecMaxOpen != 1 ||
-            !InpRiskLiveSnapshot || InpExecMagic == 0)
+            !InpRiskLiveSnapshot || !InpDecLogEveryBar || !InpRiskLogEveryBar ||
+            !InpExecLogEveryBar || InpExecMagic == 0)
          {
-            Print("[SAFETY] execution blocked at init | reason=DEMO_EXEC_CONFIG_INCOMPLETE | require event log, max-open, timeout, volume, SL, TP, risk budget, position cap, spread cap, minimum RR, duplicate windows, max-one position policy, live account refresh and nonzero magic");
+            Print("[SAFETY] execution blocked at init | reason=DEMO_EXEC_CONFIG_INCOMPLETE | require event log, max-open, timeout, volume, SL, TP, risk budget, position cap, explicit margin cap, spread cap, minimum RR, daily loss cap, duplicate windows, max-one position policy, live account refresh, per-bar decision/risk/execution logs and nonzero magic");
             return INIT_PARAMETERS_INCORRECT;
          }
       }
@@ -1505,7 +1573,7 @@ int OnInit()
    g_probe_data.Init("DataUpdate", InpProfile);
    g_probe_bar.Init("NewBarPipeline", InpProfile);
 
-   PrintFormat("GoldBattleEngine v1.20 (phase 6) | mode=%d | %s | log=%s | profile=%s | detect=%s | config=%s",
+   PrintFormat("GoldBattleEngine v1.20 (phase 7) | mode=%d | %s | log=%s | profile=%s | detect=%s | config=%s",
                (int)g_mode, _Symbol, InpLogEvents ? "on" : "off", InpProfile ? "on" : "off",
                g_detect ? "on" : "off", GBE_Hex64(g_fp));
    if(g_ctrl_on)
@@ -1525,12 +1593,14 @@ int OnInit()
                AllowedDirName(InpDecAllowedDirection), InpDecRequireCoherence ? "ON" : "off",
                GBE_DECISION_LOGIC_VERSION);
    if(g_risk_on)
-      PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | margin_pct=%.4f | max_spread=%.1f pts | min_rr=%.2f | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d | risk config=%s",
+      PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | margin_pct=%.4f | max_spread=%.1f pts | min_rr=%.2f | max_daily_loss=%.2f | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d daily_loss=%.2f valid=%s | risk config=%s",
                   GBE_RISK_LOGIC_VERSION, g_rp.volume_lots, g_rp.sl_points, g_rp.tp_points, g_rp.max_risk_money,
                   (g_rp.max_open_risk_money > 0.0) ? "on" : "off", g_rp.max_positions, g_rp.max_margin_pct,
-                  g_rp.max_spread_points, g_rp.min_rr, g_rp.dup_window_bars, g_rp.cooldown_bars,
+                  g_rp.max_spread_points, g_rp.min_rr, g_rp.max_daily_loss_money,
+                  g_rp.dup_window_bars, g_rp.cooldown_bars,
                   g_spec.point, g_spec.tick_size, g_spec.tick_value, g_spec.stops_level,
                   g_acct.equity, g_acct.open_positions, g_acct.open_risk_money, g_acct.open_risk_unknown,
+                  g_acct.daily_loss_money, g_acct.daily_loss_valid ? "yes" : "no",
                   GBE_Hex64(g_fp_risk));
    if(g_exec_on)
       PrintFormat("[EXEC] enabled | exec v=%d | requested_mode=%s | gateway=%s | send=%s | fills=%s | release_lock=%s | allow_real_send=%s | demo_only=%s | kill_switch=%s | max_open=%d | timeout=%d bars | dedup=%d bars | exec config=%s",
@@ -1542,7 +1612,7 @@ int OnInit()
                   g_xp.max_open, g_xp.timeout_bars, g_xp.dedup_bars, GBE_Hex64(g_fp_exec));
 
    // سطران جديدان: مجموعتا [INIT] و[SAFETY] (مفردات أسباب الرفض المسماة).
-   PrintFormat("[INIT] v1.20 phase 6 | symbol=%s digits=%d point=%.5f | timeframes=D1,H4,H1,M15,M5 (top-down) | ATR(%d) seeded=%s | layers: detect=%s control=%s story=%s decision=%s risk=%s exec=%s(%s) | caps: journal=%d registry=%d deals=%d | config=%s",
+   PrintFormat("[INIT] v1.20 phase 7 | symbol=%s digits=%d point=%.5f | timeframes=D1,H4,H1,M15,M5 (top-down) | ATR(%d) seeded=%s | layers: detect=%s control=%s story=%s decision=%s risk=%s exec=%s(%s) | caps: journal=%d registry=%d deals=%d | config=%s",
                _Symbol,
                (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS),
                SymbolInfoDouble(_Symbol, SYMBOL_POINT),
@@ -1610,9 +1680,7 @@ void OnTick()
             if(g_data_bad <= 5) PrintFormat("[DATA] INVALID_MARKET_DATA | bar unreadable (shift %d) - skipped, nothing is traded on it", s);
             continue;
          }
-         if(r.time <= 0 || !(r.open > 0.0) || !(r.close > 0.0) || !(r.low > 0.0) ||
-            !(r.high >= r.low) || !(r.high >= r.open) || !(r.high >= r.close) ||
-            !(r.low <= r.open) || !(r.low <= r.close))
+         if(!GBE_ValidClosedRatesBar(r))
          {
             g_data_bad++;
             if(g_data_bad <= 5)
@@ -1633,7 +1701,11 @@ void OnTick()
          for(int j = 0; j < ne; j++)
          {
             Record(g_out[j]);
-            g_sm.Process(g_out[j]);          // state machine consumes actual battle events
+            if(g_sm.Process(g_out[j]))
+               PrintFormat("[MARKET_STATE] transition | event_id=%I64u event=%s from=%s to=%s since=%s",
+                           g_out[j].id, EnumToString(g_out[j].type),
+                           MarketStateName(g_sm.Previous()), MarketStateName(g_sm.State()),
+                           TimeToString(g_sm.Since(), TIME_DATE|TIME_MINUTES));
             // Story Engine: الأنواع الستة (أفعال + حدثا النهاية). لا يغذّي المحلّل ولا يقرأ منه.
             if(g_story_on && IsStoryEvent(g_out[j].type) && g_story.OnEvent(g_out[j])) g_story_fed++;
             // Control Analyzer: Attack/Defense/Break/Rejection فقط (NEW_BAR وأحداث النهاية لا تدخل).
@@ -1732,6 +1804,15 @@ void OnTick()
                if(s == nb - 1)
                   PrintFormat("[SAFETY] execution skipped for recovered historical bars | queued M5 bars=%d | only the latest closed bar may create a DEMO intent", nb);
             }
+            if(g_data_bad > 0)
+            {
+               rr_dec.Reset();
+               if(!g_data_exec_block_noted)
+               {
+                  Print("[SAFETY] execution blocked | reason=INVALID_MARKET_DATA | one or more M5 bars were invalid/unreadable; entries remain blocked for this session");
+                  g_data_exec_block_noted = true;
+               }
+            }
             if(InpLogEvents && g_store_fail > 0)
             {
                rr_dec.Reset();
@@ -1811,8 +1892,8 @@ void OnDeinit(const int reason)
    PrintFormat("[STATE] ATR(M5,%d)=%.2f | market state=%d | bars=%I64d | events logged=%I64d | store failures=%I64d",
                InpAtrPeriod, g_atr.Value(), (int)g_sm.State(), g_bars_done, g_store.Count(), g_store_fail);
    // سطران جديدان: مجموعتا [MARKET_STATE] و[LEVEL] (تشخيص فقط).
-   PrintFormat("[MARKET_STATE] state=%d | previous=%d | since=%s | dwell=%d bars | rules=%d | note=default rules are placeholders, not calibrated",
-               (int)g_sm.State(), (int)g_sm.Previous(),
+   PrintFormat("[MARKET_STATE] state=%s | previous=%s | since=%s | dwell=%d bars | rules=%d | note=diagnostic branch only; rules are placeholders, not a decision signal",
+               MarketStateName(g_sm.State()), MarketStateName(g_sm.Previous()),
                (g_sm.Since() > 0) ? TimeToString(g_sm.Since(), TIME_DATE|TIME_MINUTES) : "n/a",
                g_sm.DwellBars(), g_sm.RuleCount());
    {
@@ -1881,6 +1962,9 @@ void OnDeinit(const int reason)
                   (dr.bar_time != 0) ? TimeToString(dr.bar_time, TIME_DATE|TIME_MINUTES) : "-",
                   EnumToString(dr.tf), KindName(dr.kind), dr.price, DecName(dr.decision),
                   DecReasonName(dr.reason), EvidenceStr(dr), GBE_Hex64(g_decision.Fp()));
+      for(int reason = 0; reason < GBE_DEC_REASONS; reason++)
+         PrintFormat("[DECISION] reason_count | reason=%s count=%I64d",
+                     DecReasonName(reason), g_decision.ReasonCount(reason));
       ReplayDecisionCheck();
    }
    if(g_risk_on)
@@ -1892,6 +1976,9 @@ void OnDeinit(const int reason)
                   EnumToString(rr.tf), KindName(rr.kind), DecName(rr.direction),
                   rr.volume, rr.sl_price, rr.tp_price, rr.risk_money, rr.risk_pct * 100.0,
                   RiskReasonName(rr.reason), GBE_Hex64(g_risk.Fp()));
+      for(int reason = 0; reason < GBE_RISK_MAX_REASONS; reason++)
+         PrintFormat("[RISK] reason_count | reason=%s count=%I64d",
+                     RiskReasonName(reason), g_risk.ReasonCount(reason));
    }
    if(g_exec_on)
    {
@@ -1916,6 +2003,9 @@ void OnDeinit(const int reason)
                   g_exec.RegistryCapacity(), g_exec.RegistryOpen(), g_exec.RegistryReserved(),
                   g_exec.RegistryReleased(), g_exec.RegistryFullRefusals(),
                   g_exec.RegistryDuplicates(), g_exec.RegistryPeak());
+      for(int reason = 0; reason < GBE_EXEC_MAX_REASONS; reason++)
+         PrintFormat("[EXEC] reason_count | reason=%s count=%I64d",
+                     ExecReasonName(reason), g_exec.ReasonCount(reason));
    }
    if(g_exec_on && InpExecPersistState)
    {

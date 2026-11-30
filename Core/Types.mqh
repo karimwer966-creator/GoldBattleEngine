@@ -47,6 +47,15 @@ enum MARKET_STATE
    STATE_RETRACEMENT
 };
 
+// Shared strict validation for a closed OHLC bar. A rejected bar must not
+// silently leave downstream state machines running on a partial sequence.
+bool GBE_ValidClosedRatesBar(const MqlRates &r)
+{
+   return r.time > 0 && r.open > 0.0 && r.close > 0.0 && r.low > 0.0 &&
+          r.high >= r.low && r.high >= r.open && r.high >= r.close &&
+          r.low <= r.open && r.low <= r.close;
+}
+
 // POD فقط (بدون string أو مصفوفات ديناميكية)،
 // حتى يمكن كتابته مباشرة بـ FileWriteStruct في سجل الأحداث (Hybrid).
 struct MarketEvent

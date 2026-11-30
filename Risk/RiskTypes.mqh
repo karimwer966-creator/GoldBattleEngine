@@ -21,9 +21,10 @@
 // 3 = configured live spread boundary in risk evaluation.
 // 4 = enforce minimum configured take-profit / stop-distance ratio.
 // 5 = reject invalid executable or source-level prices explicitly.
-#define GBE_RISK_LOGIC_VERSION   5
+// 6 = enforce configured daily equity-loss ceiling.
+#define GBE_RISK_LOGIC_VERSION   6
 #define GBE_RISK_MAX_EVIDENCE    8      // capacity, not a tunable
-#define GBE_RISK_MAX_REASONS    23     // number of ENUM_GBE_RISK_REASON values
+#define GBE_RISK_MAX_REASONS    25     // number of ENUM_GBE_RISK_REASON values
 #define GBE_RISK_REG_CAP        16      // duplicate-level registry capacity (fixed)
 
 // Append-only: these numbers are printed in the log and in tests.
@@ -52,7 +53,9 @@ enum ENUM_GBE_RISK_REASON
    GBE_RISK_R_SPREAD_UNKNOWN   = 19,  // configured spread gate, quote unavailable
    GBE_RISK_R_SPREAD_OVER      = 20,  // current spread exceeds configured maximum
    GBE_RISK_R_MIN_RR           = 21,  // configured minimum reward/risk not met
-   GBE_RISK_R_BAD_PRICE        = 22   // executable or source level price is invalid
+   GBE_RISK_R_BAD_PRICE        = 22,  // executable or source level price is invalid
+   GBE_RISK_R_DAILY_LOSS_UNKNOWN = 23, // configured daily loss gate, snapshot unavailable
+   GBE_RISK_R_DAILY_LOSS_LIMIT   = 24  // daily equity drawdown reached configured limit
 };
 
 // Everything the risk maths needs from the symbol. Filled by CRiskAdapter
@@ -98,7 +101,9 @@ struct AccountSnapshot
    int      open_positions;
    double   open_risk_money;   // -1 = unknown; sum of the open stops' risk
    int      open_risk_unknown; // positions whose risk could not be computed
-   datetime server_time;       // informational, never used in a decision
+   double   daily_loss_money;  // current-day net loss; overnight floating gains never offset losses
+   bool     daily_loss_valid;  // false if server clock/history could not establish the value
+   datetime server_time;       // informational and freshness evidence
 
    void Reset()
    {
@@ -106,6 +111,8 @@ struct AccountSnapshot
       open_positions = 0;
       open_risk_money = -1.0;
       open_risk_unknown = 0;
+      daily_loss_money = 0.0;
+      daily_loss_valid = false;
       server_time = 0;
    }
 };
@@ -156,6 +163,7 @@ struct RiskParams
    double max_margin_pct;   // 0 = margin check off; (0,1] otherwise
    double max_spread_points; // 0 = spread check off; DEMO execution must configure > 0
    double min_rr;            // 0 = RR gate off; DEMO execution must configure > 0
+   double max_daily_loss_money; // 0 = daily equity-loss gate off; DEMO execution must configure > 0
    int    dup_window_bars;  // 0 = duplicate filter off
    int    cooldown_bars;    // 0 = no cooldown
 
@@ -171,6 +179,7 @@ struct RiskParams
       max_margin_pct = 0.0;
       max_spread_points = 0.0;
       min_rr = 0.0;
+      max_daily_loss_money = 0.0;
       dup_window_bars = 0;
       cooldown_bars = 0;
    }
@@ -188,6 +197,7 @@ struct RiskParams
       if(!(max_margin_pct >= 0.0) || max_margin_pct > 1.0) return false;
       if(!(max_spread_points >= 0.0)) return false;
       if(!(min_rr >= 0.0)) return false;
+      if(!(max_daily_loss_money >= 0.0)) return false;
       if(!(dup_window_bars >= 0))  return false;
       if(!(cooldown_bars >= 0))    return false;
       return true;

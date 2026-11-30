@@ -27,6 +27,11 @@
 
 #include "Gateway.mqh"
 
+// Exact allow-list based on the owner's stated target server. Unknown IC Markets
+// demo servers remain blocked until separately verified and explicitly added.
+#define GBE_REQUIRED_DEMO_SERVER "ICMarketsSC-Demo"
+#define GBE_REAL_RECOVERY_SUPPORTED false
+
 class CRealGateway : public CGBE_Gateway
 {
 private:
@@ -148,8 +153,17 @@ public:
          detail = "demo-only policy is mandatory; real-account override is forbidden";
          return GBE_EXEC_R_NOT_DEMO;
       }
-      if(m_symbol == "")  { detail = "symbol not configured";  return GBE_EXEC_R_NOT_CONFIGURED; }
+      if(m_symbol != "XAUUSD")
+      {
+         detail = "only the exact XAUUSD symbol is allow-listed for DEMO execution";
+         return GBE_EXEC_R_SYMBOL_TRADE_DISABLED;
+      }
       if(m_magic == 0)    { detail = "magic is 0";             return GBE_EXEC_R_NOT_CONFIGURED; }
+      if(!GBE_REAL_RECOVERY_SUPPORTED)
+      {
+         detail = "RECOVERY_NOT_SUPPORTED: live order/deal state is not persisted or reconciled after restart";
+         return GBE_EXEC_R_RECOVERY_NOT_SUPPORTED;
+      }
 
       if(!(bool)TerminalInfoInteger(TERMINAL_CONNECTED))
       {
@@ -183,6 +197,13 @@ public:
             detail = "account is a CONTEST account: only a DEMO account may send";
          else
             detail = StringFormat("account type unknown (%I64d): fail closed", am);
+         return GBE_EXEC_R_NOT_DEMO;
+      }
+      const string account_server = AccountInfoString(ACCOUNT_SERVER);
+      if(account_server != GBE_REQUIRED_DEMO_SERVER)
+      {
+         detail = StringFormat("server %s is not the allow-listed DEMO server %s",
+                               account_server, GBE_REQUIRED_DEMO_SERVER);
          return GBE_EXEC_R_NOT_DEMO;
       }
 
