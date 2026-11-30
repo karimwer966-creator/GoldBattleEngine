@@ -751,6 +751,7 @@ string RiskReasonName(const int r)
       case GBE_RISK_R_SPREAD_UNKNOWN:   return "SPREAD_UNKNOWN";
       case GBE_RISK_R_SPREAD_OVER:      return "SPREAD_OVER";
       case GBE_RISK_R_MIN_RR:           return "MIN_RR";
+      case GBE_RISK_R_BAD_PRICE:        return "BAD_PRICE";
    }
    return "?";
 }

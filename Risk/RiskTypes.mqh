@@ -20,9 +20,10 @@
 // 2 = v1.20.4: live account snapshot option.
 // 3 = configured live spread boundary in risk evaluation.
 // 4 = enforce minimum configured take-profit / stop-distance ratio.
-#define GBE_RISK_LOGIC_VERSION   4
+// 5 = reject invalid executable or source-level prices explicitly.
+#define GBE_RISK_LOGIC_VERSION   5
 #define GBE_RISK_MAX_EVIDENCE    8      // capacity, not a tunable
-#define GBE_RISK_MAX_REASONS    22     // number of ENUM_GBE_RISK_REASON values
+#define GBE_RISK_MAX_REASONS    23     // number of ENUM_GBE_RISK_REASON values
 #define GBE_RISK_REG_CAP        16      // duplicate-level registry capacity (fixed)
 
 // Append-only: these numbers are printed in the log and in tests.
@@ -50,7 +51,8 @@ enum ENUM_GBE_RISK_REASON
    GBE_RISK_R_EXPOSURE_UNKNOWN = 18,  // optional gate on, open exposure unknown
    GBE_RISK_R_SPREAD_UNKNOWN   = 19,  // configured spread gate, quote unavailable
    GBE_RISK_R_SPREAD_OVER      = 20,  // current spread exceeds configured maximum
-   GBE_RISK_R_MIN_RR           = 21   // configured minimum reward/risk not met
+   GBE_RISK_R_MIN_RR           = 21,  // configured minimum reward/risk not met
+   GBE_RISK_R_BAD_PRICE        = 22   // executable or source level price is invalid
 };
 
 // Everything the risk maths needs from the symbol. Filled by CRiskAdapter

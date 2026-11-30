@@ -193,6 +193,14 @@ void TestRiskNotConfigured()
    MkReq(watch, true, GBE_WATCH);
    CHECK(Reason(p, watch, s, a) == GBE_RISK_R_NO_REQUEST);
 
+   RiskRequest bad_price;
+   MkReq(bad_price);
+   bad_price.price = 0.0;
+   CHECK(Reason(p, bad_price, s, a) == GBE_RISK_R_BAD_PRICE);
+   MkReq(bad_price);
+   bad_price.level_price = 0.0;
+   CHECK(Reason(p, bad_price, s, a) == GBE_RISK_R_BAD_PRICE);
+
    // The configured baseline is approved (so the reasons above are the only blockers).
    RiskResult ok = Eval(p, q, s, a);
    CHECK(ok.approved);
