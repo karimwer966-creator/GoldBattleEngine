@@ -143,6 +143,11 @@ public:
          detail = "owner send switch is OFF (InpExecAllowRealSend=false)";
          return GBE_EXEC_R_REAL_SEND_LOCKED;
       }
+      if(!m_demo_only)
+      {
+         detail = "demo-only policy is mandatory; real-account override is forbidden";
+         return GBE_EXEC_R_NOT_DEMO;
+      }
       if(m_symbol == "")  { detail = "symbol not configured";  return GBE_EXEC_R_NOT_CONFIGURED; }
       if(m_magic == 0)    { detail = "magic is 0";             return GBE_EXEC_R_NOT_CONFIGURED; }
 

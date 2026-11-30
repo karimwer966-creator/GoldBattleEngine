@@ -185,6 +185,7 @@ void RunChain(ChainOut &o, const bool risk_enabled, const bool exec_enabled,
       rq.tf = dr.tf;
       rq.kind = dr.kind;
       rq.price = dr.price;
+      rq.level_price = dr.price;
       rq.bar_time = dr.bar_time;
       rq.evidence_count = dr.evidence_count;
       for(int k = 0; k < dr.evidence_count; k++) rq.evidence[k] = dr.evidence[k];
@@ -352,6 +353,7 @@ void IntegrationShape(const ENUM_GBE_EVENT_TYPE first,  const ENUM_GBE_SIDE side
    rq.tf = dr.tf;
    rq.kind = dr.kind;
    rq.price = dr.price;
+   rq.level_price = dr.price;
    rq.bar_time = dr.bar_time;
    rq.evidence_count = dr.evidence_count;
    for(int k = 0; k < dr.evidence_count; k++) rq.evidence[k] = dr.evidence[k];

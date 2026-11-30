@@ -85,6 +85,8 @@ private:
       MixU((ulong)(long)MathRound(m_p.max_open_risk_money * 100.0));
       MixU((ulong)(uint)m_p.max_positions);
       MixU((ulong)(long)MathRound(m_p.max_margin_pct * 1000000.0));
+      MixU((ulong)(long)MathRound(m_p.max_spread_points * 1000.0));
+      MixU((ulong)(long)MathRound(m_p.min_rr * 1000000.0));
       MixU((ulong)(uint)m_p.dup_window_bars);
       MixU((ulong)(uint)m_p.cooldown_bars);
    }
@@ -216,6 +218,7 @@ public:
       m_result.tf = req.tf;
       m_result.kind = req.kind;
       m_result.price = req.price;
+      m_result.level_price = req.level_price;
       m_result.story_first_id = req.story_first_id;
       m_result.story_last_id = req.story_last_id;
       CopyEvidence(req);
@@ -225,6 +228,8 @@ public:
       if(!req.has_candidate ||
          (req.direction != GBE_BUY && req.direction != GBE_SELL))
                                              { EndBar(GBE_RISK_R_NO_REQUEST); return; }
+      if(!(req.price > 0.0) || !(req.level_price > 0.0))
+                                             { EndBar(GBE_RISK_R_BAD_PRICE); return; }
       // 3..4: the owner's own numbers must exist, a stop is mandatory
       if(m_p.volume_lots <= 0.0 || m_p.max_risk_money <= 0.0 || m_p.max_positions <= 0)
                                              { EndBar(GBE_RISK_R_NOT_CONFIGURED); return; }
@@ -232,6 +237,13 @@ public:
       // 5..6: the environment must be usable
       if(!spec.Ok())                         { EndBar(GBE_RISK_R_BAD_SPEC); return; }
       if(!(acct.equity > 0.0))               { EndBar(GBE_RISK_R_ACCOUNT_INVALID); return; }
+      // A configured spread gate requires a current, usable quote on this bar.
+      if(m_p.max_spread_points > 0.0)
+      {
+         if(!(spec.spread_points >= 0.0))     { EndBar(GBE_RISK_R_SPREAD_UNKNOWN); return; }
+         if(spec.spread_points > m_p.max_spread_points)
+                                                { EndBar(GBE_RISK_R_SPREAD_OVER); return; }
+      }
       // 7..9: volume validity (no clamping: a wrong volume is refused, never adjusted)
       if(m_p.volume_lots < spec.volume_min)  { EndBar(GBE_RISK_R_VOLUME_BELOW_MIN); return; }
       if(m_p.volume_lots > spec.volume_max)  { EndBar(GBE_RISK_R_VOLUME_ABOVE_MAX); return; }
@@ -241,11 +253,14 @@ public:
       // 10: broker distance rules
       if((long)m_p.sl_points < (long)spec.stops_level)
                                              { EndBar(GBE_RISK_R_STOP_TOO_CLOSE); return; }
+      if(m_p.min_rr > 0.0 &&
+         (m_p.tp_points <= 0 || ((double)m_p.tp_points / (double)m_p.sl_points) + 1e-12 < m_p.min_rr))
+                                             { EndBar(GBE_RISK_R_MIN_RR); return; }
       // 11..12: frequency rules, both off by default
       if(m_p.cooldown_bars > 0 && m_last_ok_bar >= 0 &&
          (bar - m_last_ok_bar) < (long)m_p.cooldown_bars)
                                              { EndBar(GBE_RISK_R_COOLDOWN); return; }
-      if(DuplicateFound(req.tf, req.kind, req.price, bar))
+      if(DuplicateFound(req.tf, req.kind, req.level_price, bar))
                                              { EndBar(GBE_RISK_R_DUPLICATE_LEVEL); return; }
       // 13: the owner's money budget, exact comparison (equal is accepted)
       const double risk = MoneyRisk(vol, m_p.sl_points, spec);
@@ -291,7 +306,7 @@ public:
       m_approved++;
       m_reason[GBE_RISK_R_OK]++;
       m_last_ok_bar = bar;
-      Register(req.tf, req.kind, req.price, bar);
+      Register(req.tf, req.kind, req.level_price, bar);
       MixBar();
    }
 

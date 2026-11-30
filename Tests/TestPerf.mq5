@@ -39,6 +39,7 @@ void PerfRequest(RiskRequest &q, const int i)
    q.tf = PERIOD_H1;
    q.kind = GBE_LEVEL_RESISTANCE;
    q.price = 2000.0 + (double)(i % 7);
+   q.level_price = q.price;
    q.bar_time = D'2025.01.06 00:00' + i * 300;
    q.evidence_count = 2;
    q.evidence[0] = 101;
