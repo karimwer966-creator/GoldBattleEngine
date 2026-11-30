@@ -164,6 +164,7 @@ void TestRiskInert()
    MkParams(bad); bad.max_margin_pct = 1.5;    CHECK(!b.Init(bad));
    MkParams(bad); bad.max_margin_pct = -0.1;   CHECK(!b.Init(bad));
    MkParams(bad); bad.max_daily_loss_money = -1.0; CHECK(!b.Init(bad));
+   MkParams(bad); bad.entry_slippage_buffer_points = -1; CHECK(!b.Init(bad));
    MkParams(bad); bad.dup_window_bars = -1;    CHECK(!b.Init(bad));
    MkParams(bad); bad.cooldown_bars = -1;      CHECK(!b.Init(bad));
    MkParams(bad); bad.max_margin_pct = 1.0;    CHECK(b.Init(bad));   // 1.0 is the inclusive bound
@@ -320,7 +321,52 @@ void TestRiskStops()
    CHECK_NEAR(selltp.tp_price, 1999.5, 1e-9);
 }
 
-// ---------------- 6. the money maths and its exact budget boundary ----------------
+// ---------------- 6. executable quote price and adverse drift buffer ----------------
+void TestRiskExecutablePriceAndSlippage()
+{
+   Print("-- Risk: Ask/Bid entry price is distinct from the source level; adverse drift is budgeted");
+   SymbolSpec s;
+   MkSpec(s);
+   AccountSnapshot a;
+   MkAcct(a);
+   RiskRequest q;
+   MkReq(q, true, GBE_BUY, 2000.20);
+   q.level_price = 1999.95;
+   RiskParams p;
+   MkParams(p, true, 0.10, 100, 200, 12.0);
+   p.entry_slippage_buffer_points = 20;
+   p.min_rr = 1.5; // worst case = (200-20)/(100+20)
+
+   RiskResult buy = Eval(p, q, s, a);
+   CHECK(buy.approved);
+   CHECK_NEAR(buy.price, 2000.20, 1e-12);
+   CHECK_NEAR(buy.level_price, 1999.95, 1e-12);
+   CHECK_NEAR(buy.sl_price, 1999.20, 1e-9);
+   CHECK_NEAR(buy.tp_price, 2002.20, 1e-9);
+   CHECK_NEAR(buy.risk_money, 12.0, 1e-9); // 100 SL + 20 point adverse-entry buffer
+
+   p.max_risk_money = 11.99;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_RISK_OVER_BUDGET);
+   p.max_risk_money = 12.0;
+   p.min_rr = 1.51;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_MIN_RR);
+   p.tp_points = 20;
+   p.min_rr = 0.1;
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_MIN_RR); // full buffer consumes the target
+
+   MkReq(q, true, GBE_SELL, 2000.00);
+   q.level_price = 2000.15;
+   p.tp_points = 200;
+   p.min_rr = 1.5;
+   RiskResult sell = Eval(p, q, s, a);
+   CHECK(sell.approved);
+   CHECK_NEAR(sell.price, 2000.00, 1e-12); // SELL execution reference is Bid
+   CHECK_NEAR(sell.sl_price, 2001.00, 1e-9);
+   CHECK_NEAR(sell.tp_price, 1998.00, 1e-9);
+   CHECK_NEAR(sell.risk_money, 12.0, 1e-9); // same adverse reserve is included for SELL
+}
+
+// ---------------- 7. the money maths and its exact budget boundary ----------------
 void TestRiskMoney()
 {
    Print("-- Risk: nominal risk = ticks x tick value x volume, exact budget compare");
@@ -758,6 +804,7 @@ void OnStart()
    TestRiskSpec();
    TestRiskVolume();
    TestRiskStops();
+   TestRiskExecutablePriceAndSlippage();
    TestRiskMoney();
    TestRiskGates();
    TestRiskMargin();

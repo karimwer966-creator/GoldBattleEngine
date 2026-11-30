@@ -468,9 +468,9 @@ void TestIntegrationConfirmedBuy()
    CHECK(exec.RegistryFullRefusals() == 0);
 }
 
-void TestClosedBarDataValidation()
+void TestMarketInputGuards()
 {
-   Print("-- Integration: incomplete or malformed closed bars are rejected");
+   Print("-- Integration: invalid bars, stale/future quotes, side pricing and entry gaps");
    MqlRates r;
    ZeroMemory(r);
    CHECK(!GBE_ValidClosedRatesBar(r));
@@ -485,13 +485,31 @@ void TestClosedBarDataValidation()
    r.high = 2002.0;
    r.low = 2000.5;
    CHECK(!GBE_ValidClosedRatesBar(r));          // low above open
+
+   double price = 0.0;
+   CHECK(GBE_ExecutableQuotePrice(true, 2000.00, 2000.20, price));
+   CHECK_NEAR(price, 2000.20, 1e-12);            // BUY enters at Ask
+   CHECK(GBE_ExecutableQuotePrice(false, 2000.00, 2000.20, price));
+   CHECK_NEAR(price, 2000.00, 1e-12);            // SELL enters at Bid
+   CHECK(!GBE_ExecutableQuotePrice(true, 2000.20, 2000.00, price)); // crossed quote rejected
+
+   CHECK(GBE_IsFreshTimestamp(TI0 + 100, TI0 + 160, 60));
+   CHECK(!GBE_IsFreshTimestamp(TI0 + 100, TI0 + 161, 60)); // stale by one second
+   CHECK(!GBE_IsFreshTimestamp(TI0 + 161, TI0 + 160, 60)); // future timestamp
+
+   double drift = 0.0;
+   CHECK(GBE_EntryDriftWithin(2000.00, 2000.30, 0.01, 30, drift));
+   CHECK_NEAR(drift, 30.0, 1e-9);
+   CHECK(!GBE_EntryDriftWithin(2000.00, 2000.31, 0.01, 30, drift)); // positive gap beyond deviation
+   CHECK(!GBE_EntryDriftWithin(2000.00, 1999.69, 0.01, 30, drift)); // negative/adverse gap beyond deviation
+   CHECK(!GBE_EntryDriftWithin(0.0, 2000.00, 0.01, 30, drift));
 }
 
 void OnStart()
 {
    g_tests_run = 0;
    g_tests_failed = 0;
-   TestClosedBarDataValidation();
+   TestMarketInputGuards();
    TestChainHappyPath();
    TestChainDeterminism();
    TestChainRiskClosed();

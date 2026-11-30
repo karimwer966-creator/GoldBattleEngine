@@ -58,6 +58,7 @@ InpRiskMaxMarginPct=0.0
 InpRiskMaxSpreadPoints=0.0
 InpRiskMinRR=0.0
 InpRiskMaxDailyLossMoney=0.0
+InpRiskEntrySlippageBufferPoints=0
 InpRiskLiveSnapshot=true
 InpRiskDupBars=0
 InpRiskCooldownBars=0
