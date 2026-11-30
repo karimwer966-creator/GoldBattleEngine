@@ -88,6 +88,7 @@ private:
       MixU((ulong)(long)MathRound(m_p.max_spread_points * 1000.0));
       MixU((ulong)(long)MathRound(m_p.min_rr * 1000000.0));
       MixU((ulong)(long)MathRound(m_p.max_daily_loss_money * 100.0));
+      MixU((ulong)(uint)m_p.entry_slippage_buffer_points);
       MixU((ulong)(uint)m_p.dup_window_bars);
       MixU((ulong)(uint)m_p.cooldown_bars);
    }
@@ -117,9 +118,9 @@ private:
 
 
    // Nominal loss if the stop is hit. Pure arithmetic on owner inputs.
-   double MoneyRisk(const double volume, const int sl_points, const SymbolSpec &spec) const
+   double MoneyRisk(const double volume, const double sl_points, const SymbolSpec &spec) const
    {
-      const double distance = (double)sl_points * spec.point;
+      const double distance = sl_points * spec.point;
       const double ticks    = distance / spec.tick_size;
       return ticks * spec.tick_value * volume;
    }
@@ -261,9 +262,15 @@ public:
       // 10: broker distance rules
       if((long)m_p.sl_points < (long)spec.stops_level)
                                              { EndBar(GBE_RISK_R_STOP_TOO_CLOSE); return; }
-      if(m_p.min_rr > 0.0 &&
-         (m_p.tp_points <= 0 || ((double)m_p.tp_points / (double)m_p.sl_points) + 1e-12 < m_p.min_rr))
+      if(m_p.min_rr > 0.0)
+      {
+         const double adverse = (double)m_p.entry_slippage_buffer_points;
+         const double effective_reward = (double)m_p.tp_points - adverse;
+         const double effective_risk = (double)m_p.sl_points + adverse;
+         if(m_p.tp_points <= 0 || effective_reward <= 0.0 ||
+            effective_reward / effective_risk + 1e-12 < m_p.min_rr)
                                              { EndBar(GBE_RISK_R_MIN_RR); return; }
+      }
       // 11..12: frequency rules, both off by default
       if(m_p.cooldown_bars > 0 && m_last_ok_bar >= 0 &&
          (bar - m_last_ok_bar) < (long)m_p.cooldown_bars)
@@ -271,7 +278,9 @@ public:
       if(DuplicateFound(req.tf, req.kind, req.level_price, bar))
                                              { EndBar(GBE_RISK_R_DUPLICATE_LEVEL); return; }
       // 13: the owner's money budget, exact comparison (equal is accepted)
-      const double risk = MoneyRisk(vol, m_p.sl_points, spec);
+      const double risk = MoneyRisk(vol,
+                                    (double)m_p.sl_points + (double)m_p.entry_slippage_buffer_points,
+                                    spec);
       if(risk > m_p.max_risk_money)          { EndBar(GBE_RISK_R_RISK_OVER_BUDGET); return; }
       // 13b: optional cumulative budget (off by default, refuses when unknown)
       if(m_p.max_open_risk_money > 0.0)

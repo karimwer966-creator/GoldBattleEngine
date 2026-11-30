@@ -112,6 +112,7 @@ input double             InpRiskMaxMarginPct    = 0.0;     // 0 = فحص حدّ 
 input double             InpRiskMaxSpreadPoints = 0.0;     // 0 = مطفأ؛ إرسال DEMO الحقيقي يشترط حداً صريحاً > 0
 input double             InpRiskMinRR           = 0.0;     // 0 = مطفأ؛ إرسال DEMO الحقيقي يشترط نسبة موجبة صريحة
 input double             InpRiskMaxDailyLossMoney = 0.0;    // سقف خسارة يومية؛ 0 = مطفأ، DEMO الحقيقي يشترط قيمة موجبة
+input int                InpRiskEntrySlippageBufferPoints = 0; // احتياطي انزلاق سلبي، يضاف للمخاطرة ويخصم من RR
 input int                InpRiskDupBars         = 0;       // نافذة منع تكرار المستوى (0 = مطفأة)
 input int                InpRiskCooldownBars    = 0;       // تهدئة بين القبولات (0 = مطفأة)
 input bool               InpRiskLogEveryBar     = false;   // سطر تشخيصي لكل شمعة
@@ -874,6 +875,7 @@ void FillRiskParams(RiskParams &p)
    p.max_spread_points    = InpRiskMaxSpreadPoints;
    p.min_rr               = InpRiskMinRR;
    p.max_daily_loss_money = InpRiskMaxDailyLossMoney;
+   p.entry_slippage_buffer_points = InpRiskEntrySlippageBufferPoints;
    p.dup_window_bars     = InpRiskDupBars;
    p.cooldown_bars       = InpRiskCooldownBars;
 }
@@ -894,6 +896,7 @@ ulong RiskFingerprint()
    f.AddDouble("max_spread_points", InpRiskMaxSpreadPoints);
    f.AddDouble("min_rr", InpRiskMinRR);
    f.AddDouble("max_daily_loss_money", InpRiskMaxDailyLossMoney);
+   f.AddInt("entry_slippage_buffer", InpRiskEntrySlippageBufferPoints);
    f.AddInt("dup", InpRiskDupBars);
    f.AddInt("cooldown", InpRiskCooldownBars);
    // v1.20.4: يحدّد أي لقطة يُقيَّم عليها (حيّة أم لقطة التهيئة) ⇒ يدخل البصمة.
@@ -1028,8 +1031,7 @@ bool RefreshAccountSnapshot()
       return false;
    }
    const datetime server_now = TimeTradeServer();
-   if(server_now <= 0 || fresh.server_time <= 0 || fresh.server_time > server_now ||
-      (server_now - fresh.server_time) > 60)
+   if(!GBE_IsFreshTimestamp(fresh.server_time, server_now, 60))
    {
       g_acct_fail++;
       if(g_acct_fail <= 5)
@@ -1440,12 +1442,14 @@ int OnInit()
             InpRiskMaxRiskMoney <= 0.0 || InpRiskMaxPositions <= 0 ||
             InpRiskMaxMarginPct <= 0.0 || InpRiskMaxSpreadPoints <= 0.0 ||
             InpRiskMinRR <= 0.0 || InpRiskMaxDailyLossMoney <= 0.0 ||
+            InpExecDeviationPts <= 0 ||
+            (long)InpRiskEntrySlippageBufferPoints < 2 * (long)InpExecDeviationPts ||
             InpRiskDupBars <= 0 || InpExecDedupBars <= 0 ||
             InpRiskMaxPositions != 1 || InpExecMaxOpen != 1 ||
             !InpRiskLiveSnapshot || !InpDecLogEveryBar || !InpRiskLogEveryBar ||
             !InpExecLogEveryBar || InpExecMagic == 0)
          {
-            Print("[SAFETY] execution blocked at init | reason=DEMO_EXEC_CONFIG_INCOMPLETE | require event log, max-open, timeout, volume, SL, TP, risk budget, position cap, explicit margin cap, spread cap, minimum RR, daily loss cap, duplicate windows, max-one position policy, live account refresh, per-bar decision/risk/execution logs and nonzero magic");
+            Print("[SAFETY] execution blocked at init | reason=DEMO_EXEC_CONFIG_INCOMPLETE | require event log, max-open, timeout, volume, SL, TP, risk budget, position cap, explicit margin cap, spread cap, minimum RR, daily loss cap, adverse-slippage buffer >= twice the preflight/server deviation allowance, duplicate windows, max-one position policy, live account refresh, per-bar decision/risk/execution logs and nonzero magic");
             return INIT_PARAMETERS_INCORRECT;
          }
       }
@@ -1593,11 +1597,11 @@ int OnInit()
                AllowedDirName(InpDecAllowedDirection), InpDecRequireCoherence ? "ON" : "off",
                GBE_DECISION_LOGIC_VERSION);
    if(g_risk_on)
-      PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | margin_pct=%.4f | max_spread=%.1f pts | min_rr=%.2f | max_daily_loss=%.2f | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d daily_loss=%.2f valid=%s | risk config=%s",
+      PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | margin_pct=%.4f | max_spread=%.1f pts | min_rr=%.2f | max_daily_loss=%.2f | entry_slippage_buffer=%d pts | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d daily_loss=%.2f valid=%s | risk config=%s",
                   GBE_RISK_LOGIC_VERSION, g_rp.volume_lots, g_rp.sl_points, g_rp.tp_points, g_rp.max_risk_money,
                   (g_rp.max_open_risk_money > 0.0) ? "on" : "off", g_rp.max_positions, g_rp.max_margin_pct,
                   g_rp.max_spread_points, g_rp.min_rr, g_rp.max_daily_loss_money,
-                  g_rp.dup_window_bars, g_rp.cooldown_bars,
+                  g_rp.entry_slippage_buffer_points, g_rp.dup_window_bars, g_rp.cooldown_bars,
                   g_spec.point, g_spec.tick_size, g_spec.tick_value, g_spec.stops_level,
                   g_acct.equity, g_acct.open_positions, g_acct.open_risk_money, g_acct.open_risk_unknown,
                   g_acct.daily_loss_money, g_acct.daily_loss_valid ? "yes" : "no",
@@ -1767,9 +1771,12 @@ void OnTick()
                if(g_risk_adapter.CurrentQuote(_Symbol, g_spec, bid, ask, spread))
                {
                   eval_spec.spread_points = spread;
-                  // Price the protected order from the executable side of the current quote,
-                  // while retaining the decision level separately for duplicate detection.
-                  rq.price = (rq.direction == GBE_BUY) ? ask : bid;
+                  // Price from the executable quote side; preserve the story level for dedup.
+                  double executable_price = 0.0;
+                  if(GBE_ExecutableQuotePrice(rq.direction == GBE_BUY, bid, ask, executable_price))
+                     rq.price = executable_price;
+                  else
+                     eval_spec.spread_points = -1.0;
                   if(g_rp.max_margin_pct > 0.0)
                   {
                      double required = 0.0;

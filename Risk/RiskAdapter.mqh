@@ -151,8 +151,8 @@ public:
       MqlTick tick;
       if(!SymbolInfoTick(symbol, tick)) return false;
       const datetime server_now = TimeTradeServer();
-      if(tick.time <= 0 || server_now <= 0 || server_now < tick.time ||
-         (server_now - tick.time) > 60) return false;  // stale quote: fail closed after 60 seconds
+      if(!GBE_IsFreshTimestamp(tick.time, server_now, 60))
+         return false;  // stale/future quote: fail closed after 60 seconds
       if(!(tick.bid > 0.0) || !(tick.ask > 0.0) || tick.ask < tick.bid) return false;
       bid = tick.bid;
       ask = tick.ask;

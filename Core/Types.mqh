@@ -56,6 +56,32 @@ bool GBE_ValidClosedRatesBar(const MqlRates &r)
           r.low <= r.open && r.low <= r.close;
 }
 
+bool GBE_IsFreshTimestamp(const datetime observed, const datetime now, const int max_age_seconds)
+{
+   return observed > 0 && now > 0 && max_age_seconds >= 0 && observed <= now &&
+          (now - observed) <= (datetime)max_age_seconds;
+}
+
+bool GBE_ExecutableQuotePrice(const bool is_buy, const double bid, const double ask, double &price)
+{
+   price = 0.0;
+   if(!(bid > 0.0) || !(ask > 0.0) || ask < bid) return false;
+   price = is_buy ? ask : bid;
+   return price > 0.0;
+}
+
+// Absolute quote movement from the risk-approved executable reference.
+// A gap outside the configured bound must never reach the broker gateway.
+bool GBE_EntryDriftWithin(const double reference_price, const double current_price,
+                          const double point, const int max_drift_points, double &drift_points)
+{
+   drift_points = -1.0;
+   if(!(reference_price > 0.0) || !(current_price > 0.0) || !(point > 0.0) || max_drift_points < 0)
+      return false;
+   drift_points = MathAbs(current_price - reference_price) / point;
+   return MathIsValidNumber(drift_points) && drift_points <= (double)max_drift_points;
+}
+
 // POD فقط (بدون string أو مصفوفات ديناميكية)،
 // حتى يمكن كتابته مباشرة بـ FileWriteStruct في سجل الأحداث (Hybrid).
 struct MarketEvent

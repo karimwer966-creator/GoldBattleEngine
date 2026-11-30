@@ -22,7 +22,8 @@
 // 4 = enforce minimum configured take-profit / stop-distance ratio.
 // 5 = reject invalid executable or source-level prices explicitly.
 // 6 = enforce configured daily equity-loss ceiling.
-#define GBE_RISK_LOGIC_VERSION   6
+// 7 = include adverse entry-drift buffer in stop risk and reward/risk tests.
+#define GBE_RISK_LOGIC_VERSION   7
 #define GBE_RISK_MAX_EVIDENCE    8      // capacity, not a tunable
 #define GBE_RISK_MAX_REASONS    25     // number of ENUM_GBE_RISK_REASON values
 #define GBE_RISK_REG_CAP        16      // duplicate-level registry capacity (fixed)
@@ -164,6 +165,7 @@ struct RiskParams
    double max_spread_points; // 0 = spread check off; DEMO execution must configure > 0
    double min_rr;            // 0 = RR gate off; DEMO execution must configure > 0
    double max_daily_loss_money; // 0 = daily equity-loss gate off; DEMO execution must configure > 0
+   int    entry_slippage_buffer_points; // conservative adverse entry drift used in risk and RR math
    int    dup_window_bars;  // 0 = duplicate filter off
    int    cooldown_bars;    // 0 = no cooldown
 
@@ -180,6 +182,7 @@ struct RiskParams
       max_spread_points = 0.0;
       min_rr = 0.0;
       max_daily_loss_money = 0.0;
+      entry_slippage_buffer_points = 0;
       dup_window_bars = 0;
       cooldown_bars = 0;
    }
@@ -198,6 +201,7 @@ struct RiskParams
       if(!(max_spread_points >= 0.0)) return false;
       if(!(min_rr >= 0.0)) return false;
       if(!(max_daily_loss_money >= 0.0)) return false;
+      if(!(entry_slippage_buffer_points >= 0)) return false;
       if(!(dup_window_bars >= 0))  return false;
       if(!(cooldown_bars >= 0))    return false;
       return true;

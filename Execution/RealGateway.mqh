@@ -263,6 +263,13 @@ public:
          detail = "symbol point/stops level unusable";
          return GBE_EXEC_R_PREFLIGHT_FAILED;
       }
+      double drift_points = 0.0;
+      if(!GBE_EntryDriftWithin(in.price, market_price, point, m_deviation_pts, drift_points))
+      {
+         detail = StringFormat("entry quote drift %.1f points exceeds configured deviation %d; stale/gapped intent refused",
+                               drift_points, m_deviation_pts);
+         return GBE_EXEC_R_PREFLIGHT_FAILED;
+      }
       if(type == ORDER_TYPE_BUY)
       {
          if(!(sl < market_price) || (tp > 0.0 && !(tp > market_price)))
