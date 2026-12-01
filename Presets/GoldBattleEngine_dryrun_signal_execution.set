@@ -1,0 +1,81 @@
+; GoldBattleEngine v1.20 - SIGNAL-DRIVEN DRY-RUN (NO BROKER ORDERS)
+; Exercises detector -> Story -> Decision -> Risk -> Executor on the in-memory gateway.
+; Real detector/story events only; synthetic test signal stays OFF.
+; AUTO selects the mock gateway because BOTH real-send switches below stay OFF.
+; Expected fills are mock(in-memory); they do NOT appear as MT5 Strategy Tester trades.
+; Risk values are illustrative wiring-test limits, not trading advice or a strategy.
+; Load only in Strategy Tester after compiling the current source branch.
+;
+InpExecMode=2
+InpM5Bars=10000
+InpHtfBars=1000
+InpAtrPeriod=14
+InpLogEvents=true
+InpProfile=true
+InpDetect=true
+InpWinD1=5
+InpWinH4=10
+InpWinH1=24
+InpWinM15=48
+InpWinM5=0
+InpAttackK=0.5
+InpTailRatio=0.5
+InpBreakCloses=2
+InpExpireBars=24
+InpMaxBattles=64
+InpControl=true
+InpCtrlWindowBars=288
+InpCtrlWAttack=1.0
+InpCtrlWDefense=1.0
+InpCtrlWBreak=1.0
+InpCtrlWRejection=1.0
+InpCtrlWD1=1.0
+InpCtrlWH4=1.0
+InpCtrlWH1=1.0
+InpCtrlWM15=1.0
+InpCtrlWM5=1.0
+InpCtrlThreshold=0.20
+InpCtrlHysteresis=0.05
+InpStory=true
+InpDecEnabled=true
+InpDecBrokenPolicy=1
+InpDecUnbrokenPolicy=-1
+InpDecRequireControl=0
+InpDecRequireCoherence=false
+InpDecAllowedDirection=0
+InpDecMinStoryEvents=1
+InpDecMaxCandidates=1
+InpDecCooldownBars=0
+InpDecLogEveryBar=true
+InpRiskEnabled=true
+InpRiskVolumeLots=0.01
+InpRiskSlPoints=500
+InpRiskTpPoints=1000
+InpRiskMaxRiskMoney=10.0
+InpRiskMaxOpenRisk=0.0
+InpRiskMaxPositions=1
+InpRiskMaxMarginPct=0.0
+InpRiskMaxSpreadPoints=0.0
+InpRiskMinRR=0.0
+InpRiskMaxDailyLossMoney=0.0
+InpRiskEntrySlippageBufferPoints=0
+InpRiskLiveSnapshot=true
+InpRiskDupBars=0
+InpRiskCooldownBars=0
+InpRiskLogEveryBar=true
+InpExecEnabled=true
+InpExecMaxOpen=1
+InpExecTimeoutBars=12
+InpExecDedupBars=0
+InpExecKillSwitch=false
+InpExecReleaseLock=false
+InpExecAllowRealSend=false
+InpExecDemoOnly=true
+InpExecMagic=20261201
+InpExecLogEveryBar=true
+InpExecPersistState=false
+InpExecStateFile=GBE_dryrun_state.bin
+InpExecDeviationPts=0
+InpExecFilling=0
+InpTestSignal=0
+InpTestSignalAck=false
