@@ -303,6 +303,8 @@ string DecReasonName(const int r)
       case GBE_DEC_R_POLICY_UNBROKEN:  return "POLICY_UNBROKEN";
       case GBE_DEC_R_INCOHERENT:       return "INCOHERENT";
       case GBE_DEC_R_DIRECTION_BLOCKED: return "DIRECTION_BLOCKED";
+      case GBE_DEC_R_DUPLICATE_SETUP:   return "DUPLICATE_SETUP";
+      case GBE_DEC_R_SETUP_ID_UNKNOWN:  return "SETUP_ID_UNKNOWN";
       default:                         return "NONE";
    }
 }
@@ -901,6 +903,7 @@ ulong RiskFingerprint()
    f.AddInt("cooldown", InpRiskCooldownBars);
    // v1.20.4: يحدّد أي لقطة يُقيَّم عليها (حيّة أم لقطة التهيئة) ⇒ يدخل البصمة.
    f.AddInt("live_acct", InpRiskLiveSnapshot ? 1 : 0);
+   f.AddString("position_magic", StringFormat("%I64u", InpExecMagic));
    return f.Value();
 }
 
@@ -945,13 +948,10 @@ void FillRiskRequest(const DecisionResult &d, RiskRequest &q)
    q.price            = d.price;
    q.level_price      = d.price;
    q.bar_time         = d.bar_time;
+   q.story_first_id   = d.story_first_id;
+   q.story_last_id    = d.story_last_id;
    q.evidence_count   = d.evidence_count;
    for(int i = 0; i < d.evidence_count && i < GBE_RISK_MAX_EVIDENCE; i++) q.evidence[i] = d.evidence[i];
-   if(d.evidence_count > 0)
-   {
-      q.story_first_id = d.evidence[0];
-      q.story_last_id  = d.evidence[d.evidence_count - 1];
-   }
 }
 
 
@@ -1021,7 +1021,7 @@ bool RefreshAccountSnapshot()
    if(!InpRiskLiveSnapshot) return true;
    if(MQLInfoInteger(MQL_TESTER)) return true;     // التيستر: لقطة التهيئة
    AccountSnapshot fresh;
-   if(!g_risk_adapter.LoadAccountWithRisk(fresh, _Symbol, g_spec,
+   if(!g_risk_adapter.LoadAccountWithRisk(fresh, _Symbol, InpExecMagic, g_spec,
                                          g_rp.max_daily_loss_money > 0.0))
    {
       g_acct_fail++;
@@ -1408,7 +1408,7 @@ int OnInit()
          Print("GoldBattleEngine: مواصفات الرمز غير قابلة للاستخدام (point/tick/step أو tick_value معدوم). لا مخاطرة بلا مواصفات.");
          return INIT_PARAMETERS_INCORRECT;
       }
-      if(!g_risk_adapter.LoadAccountWithRisk(g_acct, _Symbol, g_spec,
+      if(!g_risk_adapter.LoadAccountWithRisk(g_acct, _Symbol, InpExecMagic, g_spec,
                                              g_rp.max_daily_loss_money > 0.0))
       {
          Print("GoldBattleEngine: لقطة الحساب غير صالحة عند التهيئة");
@@ -1439,7 +1439,7 @@ int OnInit()
       {
          if(!InpLogEvents || InpExecMaxOpen <= 0 || InpExecTimeoutBars <= 0 ||
             InpRiskVolumeLots <= 0.0 || InpRiskSlPoints <= 0 || InpRiskTpPoints <= 0 ||
-            InpRiskMaxRiskMoney <= 0.0 || InpRiskMaxPositions <= 0 ||
+            InpRiskMaxRiskMoney <= 0.0 || InpRiskMaxOpenRisk <= 0.0 || InpRiskMaxPositions <= 0 ||
             InpRiskMaxMarginPct <= 0.0 || InpRiskMaxSpreadPoints <= 0.0 ||
             InpRiskMinRR <= 0.0 || InpRiskMaxDailyLossMoney <= 0.0 ||
             InpExecDeviationPts <= 0 ||
@@ -1449,7 +1449,7 @@ int OnInit()
             !InpRiskLiveSnapshot || !InpDecLogEveryBar || !InpRiskLogEveryBar ||
             !InpExecLogEveryBar || InpExecMagic == 0)
          {
-            Print("[SAFETY] execution blocked at init | reason=DEMO_EXEC_CONFIG_INCOMPLETE | require event log, max-open, timeout, volume, SL, TP, risk budget, position cap, explicit margin cap, spread cap, minimum RR, daily loss cap, adverse-slippage buffer >= twice the preflight/server deviation allowance, duplicate windows, max-one position policy, live account refresh, per-bar decision/risk/execution logs and nonzero magic");
+            Print("[SAFETY] execution blocked at init | reason=DEMO_EXEC_CONFIG_INCOMPLETE | require event log, max-open, timeout, volume, SL, TP, per-trade and cumulative open-risk budgets, position cap, explicit margin cap, spread cap, minimum RR, daily loss cap, adverse-slippage buffer >= twice the preflight/server deviation allowance, duplicate windows, max-one position policy, live account refresh, per-bar decision/risk/execution logs and nonzero magic");
             return INIT_PARAMETERS_INCORRECT;
          }
       }
@@ -1493,6 +1493,7 @@ int OnInit()
                   g_exec.RegistryCapacity(), GBE_EXEC_JOURNAL_CAP);
       g_fp_exec = ExecFingerprint(g_xp);
       g_exec_state.SetName(InpExecStateFile);
+      bool restart_state_valid = false;
       if(InpExecPersistState)
       {
          long  lb = -1;
@@ -1500,15 +1501,16 @@ int OnInit()
          ulong fp = 0;
          if(g_exec_state.Load(lb, id, fp))
          {
-            if(fp == g_fp_exec)
+            if(CExecStateStore::MatchesConfig(lb, fp, g_fp_exec))
             {
                g_exec.SeedRestart(lb, id);
+               restart_state_valid = true;
                PrintFormat("[EXEC] restart state loaded | floor bar=%I64d | identity=%s | exec config=%s",
                            lb, GBE_Hex64(id), GBE_Hex64(fp));
             }
             else
             {
-               PrintFormat("[EXEC] restart state ignored: written by another configuration (file=%s, now=%s)",
+               PrintFormat("[EXEC] restart state ignored: invalid floor or different configuration (file=%s, now=%s)",
                            GBE_Hex64(fp), GBE_Hex64(g_fp_exec));
             }
          }
@@ -1517,6 +1519,11 @@ int OnInit()
       }
       else
          Print("[EXEC] restart state: persistence off (InpExecPersistState=false; the floor is unseeded)");
+      if(g_exec_real && !restart_state_valid)
+      {
+         Print("[SAFETY] execution blocked at init | reason=RESTART_STATE_UNAVAILABLE | real-send requires a valid matching restart floor");
+         return INIT_FAILED;
+      }
 
       // مصالحة بداية الجلسة: قراءة فقط لما يملكه هذا الإكسبيرت (magic + رمز).
       const int mine = g_exec_real ? g_gw_real.OpenCount() : g_gw_mock.OpenCount();
@@ -1597,10 +1604,10 @@ int OnInit()
                AllowedDirName(InpDecAllowedDirection), InpDecRequireCoherence ? "ON" : "off",
                GBE_DECISION_LOGIC_VERSION);
    if(g_risk_on)
-      PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | margin_pct=%.4f | max_spread=%.1f pts | min_rr=%.2f | max_daily_loss=%.2f | entry_slippage_buffer=%d pts | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d daily_loss=%.2f valid=%s | risk config=%s",
+      PrintFormat("[RISK] enabled | risk v=%d | volume=%.2f | sl=%d pts | tp=%d pts | max_risk=%.2f | max_open_risk=%s | max_positions=%d | position_owner=%s+%I64u | margin_pct=%.4f | max_spread=%.1f pts | min_rr=%.2f | max_daily_loss=%.2f | entry_slippage_buffer=%d pts | dup=%d bars | cooldown=%d bars | point=%.5f tick=%.5f tick_value_max=%.5f stops_level=%d | equity=%.2f open=%d open_risk=%.2f unknown=%d daily_loss=%.2f valid=%s | risk config=%s",
                   GBE_RISK_LOGIC_VERSION, g_rp.volume_lots, g_rp.sl_points, g_rp.tp_points, g_rp.max_risk_money,
-                  (g_rp.max_open_risk_money > 0.0) ? "on" : "off", g_rp.max_positions, g_rp.max_margin_pct,
-                  g_rp.max_spread_points, g_rp.min_rr, g_rp.max_daily_loss_money,
+                  (g_rp.max_open_risk_money > 0.0) ? "on" : "off", g_rp.max_positions, _Symbol, InpExecMagic,
+                  g_rp.max_margin_pct, g_rp.max_spread_points, g_rp.min_rr, g_rp.max_daily_loss_money,
                   g_rp.entry_slippage_buffer_points, g_rp.dup_window_bars, g_rp.cooldown_bars,
                   g_spec.point, g_spec.tick_size, g_spec.tick_value, g_spec.stops_level,
                   g_acct.equity, g_acct.open_positions, g_acct.open_risk_money, g_acct.open_risk_unknown,
@@ -1744,8 +1751,9 @@ void OnTick()
             }
             // سطر جديد (v1.20.4): يُطبع عند وجود إعداد فعلي فقط، لا لكل شمعة.
             if(dr_dec.has_setup)
-               PrintFormat("[DECISION] setup | bar=%s kind=%s state=%s structural=%s policy=%s control=%s events=%d (breaks=%d rejections=%d defenses=%d) evidence=%d reason=%s -> %s",
-                           TimeToString(dr_dec.bar_time, TIME_DATE|TIME_MINUTES), KindName(dr_dec.kind),
+               PrintFormat("[DECISION] setup | bar=%s story=%I64u..%I64u kind=%s state=%s structural=%s policy=%s control=%s events=%d (breaks=%d rejections=%d defenses=%d) evidence=%d reason=%s -> %s",
+                           TimeToString(dr_dec.bar_time, TIME_DATE|TIME_MINUTES), dr_dec.story_first_id,
+                           dr_dec.story_last_id, KindName(dr_dec.kind),
                            dr_dec.story_broken ? "BROKEN" : "UNBROKEN", StructDirName(dr_dec.structural_dir),
                            DecPolicyName(dr_dec.story_broken ? InpDecBrokenPolicy : InpDecUnbrokenPolicy),
                            CtrlName(dr_dec.control), dr_dec.story_events, dr_dec.story_breaks,

@@ -230,7 +230,8 @@ public:
       if(!req.has_candidate ||
          (req.direction != GBE_BUY && req.direction != GBE_SELL))
                                              { EndBar(GBE_RISK_R_NO_REQUEST); return; }
-      if(!(req.price > 0.0) || !(req.level_price > 0.0))
+      if(!(req.price > 0.0) || !(req.level_price > 0.0) ||
+         !MathIsValidNumber(req.price) || !MathIsValidNumber(req.level_price))
                                              { EndBar(GBE_RISK_R_BAD_PRICE); return; }
       // 3..4: the owner's own numbers must exist, a stop is mandatory
       if(m_p.volume_lots <= 0.0 || m_p.max_risk_money <= 0.0 || m_p.max_positions <= 0)
@@ -238,7 +239,15 @@ public:
       if(m_p.sl_points <= 0)                 { EndBar(GBE_RISK_R_NO_STOP); return; }
       // 5..6: the environment must be usable
       if(!spec.Ok())                         { EndBar(GBE_RISK_R_BAD_SPEC); return; }
-      if(!(acct.equity > 0.0))               { EndBar(GBE_RISK_R_ACCOUNT_INVALID); return; }
+      if(!(acct.equity > 0.0) || !MathIsValidNumber(acct.equity) || acct.open_positions < 0)
+                                             { EndBar(GBE_RISK_R_ACCOUNT_INVALID); return; }
+      // Unknown or internally inconsistent position exposure is never treated
+      // as zero, even when the optional cumulative cash-risk ceiling is disabled.
+      if(acct.open_risk_unknown != 0 || !(acct.open_risk_money >= 0.0) ||
+         !MathIsValidNumber(acct.open_risk_money) ||
+         (acct.open_positions == 0 && acct.open_risk_money != 0.0) ||
+         (acct.open_positions > 0 && !(acct.open_risk_money > 0.0)))
+                                             { EndBar(GBE_RISK_R_EXPOSURE_UNKNOWN); return; }
       if(m_p.max_daily_loss_money > 0.0)
       {
          if(!acct.daily_loss_valid || !(acct.daily_loss_money >= 0.0))
@@ -281,6 +290,8 @@ public:
       const double risk = MoneyRisk(vol,
                                     (double)m_p.sl_points + (double)m_p.entry_slippage_buffer_points,
                                     spec);
+      if(!(risk > 0.0) || !MathIsValidNumber(risk))
+                                             { EndBar(GBE_RISK_R_BAD_SPEC); return; }
       if(risk > m_p.max_risk_money)          { EndBar(GBE_RISK_R_RISK_OVER_BUDGET); return; }
       // 13b: optional cumulative budget (off by default, refuses when unknown)
       if(m_p.max_open_risk_money > 0.0)

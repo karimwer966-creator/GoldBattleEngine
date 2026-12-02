@@ -3,6 +3,7 @@
 #include "../Intelligence/BattleCommon.mqh"
 #include "../Risk/RiskTypes.mqh"
 #include "../Risk/RiskManager.mqh"
+#include "../Risk/RiskAdapter.mqh"
 #include "TestFramework.mqh"
 
 // All numbers below are test data (a synthetic specification and account).
@@ -41,6 +42,8 @@ void MkAcct(AccountSnapshot &a, const double equity = 10000.0, const int pos = 0
    a.margin_free = equity;
    a.margin_required = margin;
    a.open_positions = pos;
+   a.open_risk_money = (pos > 0) ? (double)pos * 10.0 : 0.0; // synthetic known stop risk per fixture position
+   a.open_risk_unknown = 0;
    a.daily_loss_money = 0.0;
    a.daily_loss_valid = true;
    a.server_time = TR0;
@@ -773,7 +776,8 @@ void TestRiskExposure()
 
    MkParams(p);
    p.max_open_risk_money = 100.0;               // gate on (risk of one trade here = 10)
-   MkAcct(a);                                   // open risk unknown (-1 after Reset)
+   MkAcct(a);
+   a.open_risk_money = -1.0;                    // missing adapter value is UNKNOWN
    CHECK(Reason(p, q, s, a) == GBE_RISK_R_EXPOSURE_UNKNOWN);
 
    a.open_risk_money = 0.0;
@@ -790,9 +794,56 @@ void TestRiskExposure()
    a.open_risk_unknown = 1;
    CHECK(Reason(p, q, s, a) == GBE_RISK_R_EXPOSURE_UNKNOWN);
 
-   // Gate off by default: an unknown exposure is ignored.
+   // Unknown or inconsistent existing exposure fails closed even when the optional cap is off.
    MkParams(p);
-   CHECK(Reason(p, q, s, a) == GBE_RISK_R_OK);
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_EXPOSURE_UNKNOWN);
+   a.open_risk_unknown = 0;
+   a.open_positions = 1;
+   a.open_risk_money = 0.0; // positive owned-position count cannot be paired with zero risk
+   CHECK(Reason(p, q, s, a) == GBE_RISK_R_EXPOSURE_UNKNOWN);
+}
+
+void TestRiskAdapterPositionMath()
+{
+   Print("-- Risk adapter helpers: ownership, stops, daily cash classification and snapshot stability");
+   SymbolSpec s;
+   MkSpec(s);
+   double money = -1.0;
+
+   CHECK(CRiskAdapter::OwnsPosition("XAUUSD", 77, "XAUUSD", 77));
+   CHECK(!CRiskAdapter::OwnsPosition("XAUUSD", 78, "XAUUSD", 77));
+   CHECK(!CRiskAdapter::OwnsPosition("EURUSD", 77, "XAUUSD", 77));
+
+   CHECK(CRiskAdapter::CalcPositionRisk(POSITION_TYPE_BUY, 0.10, 2000.0, 1999.0, s, money));
+   CHECK_NEAR(money, 10.0, 1e-10);
+   CHECK(CRiskAdapter::CalcPositionRisk(POSITION_TYPE_SELL, 0.10, 2000.0, 2001.0, s, money));
+   CHECK_NEAR(money, 10.0, 1e-10);
+
+   CHECK(!CRiskAdapter::CalcPositionRisk(POSITION_TYPE_BUY, 0.10, 2000.0, 0.0, s, money));
+   CHECK(!CRiskAdapter::CalcPositionRisk(POSITION_TYPE_BUY, 0.10, 2000.0, 2001.0, s, money));
+   CHECK(!CRiskAdapter::CalcPositionRisk(POSITION_TYPE_SELL, 0.10, 2000.0, 1999.0, s, money));
+   CHECK(!CRiskAdapter::CalcPositionRisk(POSITION_TYPE_BUY, 0.0, 2000.0, 1999.0, s, money));
+
+   SymbolSpec invalid = s;
+   invalid.tick_size = 0.0;
+   CHECK(!CRiskAdapter::CalcPositionRisk(POSITION_TYPE_BUY, 0.10, 2000.0, 1999.0, invalid, money));
+
+   double contribution = 999.0;
+   CHECK(CRiskAdapter::DailyDealContribution(DEAL_TYPE_BUY, -4.5, contribution));
+   CHECK_NEAR(contribution, -4.5, 1e-12);
+   CHECK(CRiskAdapter::DailyDealContribution(DEAL_TYPE_SELL, 8.0, contribution));
+   CHECK_NEAR(contribution, 8.0, 1e-12);
+   CHECK(CRiskAdapter::DailyDealContribution(DEAL_TYPE_BALANCE, 500.0, contribution));
+   CHECK_NEAR(contribution, 0.0, 1e-12); // positive deposit cannot mask a loss
+   CHECK(CRiskAdapter::DailyDealContribution(DEAL_TYPE_BALANCE, -25.0, contribution));
+   CHECK_NEAR(contribution, -25.0, 1e-12); // negative withdrawal/charge is conservative loss
+   CHECK(CRiskAdapter::DailyDealContribution(DEAL_TYPE_COMMISSION, -1.2, contribution));
+   CHECK_NEAR(contribution, -1.2, 1e-12);
+
+   CHECK(CRiskAdapter::AccountValuesStable(1000.0, 900.0, 700.0,
+                                            1000.004, 900.0, 699.996));
+   CHECK(!CRiskAdapter::AccountValuesStable(1000.0, 900.0, 700.0,
+                                             1000.01, 900.0, 700.0));
 }
 
 void OnStart()
@@ -817,5 +868,6 @@ void OnStart()
    TestRiskMinRR();
    TestRiskDailyLoss();
    TestRiskExposure();
+   TestRiskAdapterPositionMath();
    GBE_Summary();
 }

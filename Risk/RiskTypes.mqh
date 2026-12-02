@@ -23,7 +23,12 @@
 // 5 = reject invalid executable or source-level prices explicitly.
 // 6 = enforce configured daily equity-loss ceiling.
 // 7 = include adverse entry-drift buffer in stop risk and reward/risk tests.
-#define GBE_RISK_LOGIC_VERSION   7
+// 8 = reject unknown open exposure unconditionally; position ownership is symbol+magic.
+// 9 = reject non-finite symbol specs, prices, account equity and computed cash risk.
+// 10 = validate daily-deal cash classification and reject changing account totals during snapshot.
+// 11 = use the most conservative valid generic/profit/loss tick value supplied by symbol metadata.
+// 12 = reject inconsistency between owned position count and open-risk sum.
+#define GBE_RISK_LOGIC_VERSION   12
 #define GBE_RISK_MAX_EVIDENCE    8      // capacity, not a tunable
 #define GBE_RISK_MAX_REASONS    25     // number of ENUM_GBE_RISK_REASON values
 #define GBE_RISK_REG_CAP        16      // duplicate-level registry capacity (fixed)
@@ -50,7 +55,7 @@ enum ENUM_GBE_RISK_REASON
    GBE_RISK_R_MARGIN_UNKNOWN   = 15,  // margin check on, margin required unknown
    GBE_RISK_R_MARGIN_OVER      = 16,
    GBE_RISK_R_EXPOSURE_OVER    = 17,  // optional cumulative budget exceeded
-   GBE_RISK_R_EXPOSURE_UNKNOWN = 18,  // optional gate on, open exposure unknown
+   GBE_RISK_R_EXPOSURE_UNKNOWN = 18,  // open exposure not safely known
    GBE_RISK_R_SPREAD_UNKNOWN   = 19,  // configured spread gate, quote unavailable
    GBE_RISK_R_SPREAD_OVER      = 20,  // current spread exceeds configured maximum
    GBE_RISK_R_MIN_RR           = 21,  // configured minimum reward/risk not met
@@ -65,7 +70,7 @@ struct SymbolSpec
 {
    double point;          // SYMBOL_POINT
    double tick_size;      // SYMBOL_TRADE_TICK_SIZE
-   double tick_value;     // SYMBOL_TRADE_TICK_VALUE (account currency, 1 lot)
+   double tick_value;     // max(generic, profit, loss) tick value, account currency per lot
    double contract_size;  // SYMBOL_TRADE_CONTRACT_SIZE (diagnostic here)
    double volume_min;     // SYMBOL_VOLUME_MIN
    double volume_max;     // SYMBOL_VOLUME_MAX
@@ -87,8 +92,11 @@ struct SymbolSpec
    // Structural usability of the specification, nothing else.
    bool Ok() const
    {
-      return valid && point > 0.0 && tick_size > 0.0 && tick_value > 0.0
-             && volume_min > 0.0 && volume_max >= volume_min && volume_step > 0.0;
+      return valid && MathIsValidNumber(point) && MathIsValidNumber(tick_size) &&
+             MathIsValidNumber(tick_value) && MathIsValidNumber(volume_min) &&
+             MathIsValidNumber(volume_max) && MathIsValidNumber(volume_step) &&
+             point > 0.0 && tick_size > 0.0 && tick_value > 0.0 &&
+             volume_min > 0.0 && volume_max >= volume_min && volume_step > 0.0;
    }
 };
 
@@ -191,16 +199,16 @@ struct RiskParams
    // not configured) and yields an explicit refusal reason, not an Init error.
    bool Valid() const
    {
-      if(!(volume_lots >= 0.0))    return false;
+      if(!MathIsValidNumber(volume_lots) || !(volume_lots >= 0.0)) return false;
       if(!(sl_points >= 0))        return false;
       if(!(tp_points >= 0))        return false;
-      if(!(max_risk_money >= 0.0)) return false;
-      if(!(max_open_risk_money >= 0.0)) return false;
+      if(!MathIsValidNumber(max_risk_money) || !(max_risk_money >= 0.0)) return false;
+      if(!MathIsValidNumber(max_open_risk_money) || !(max_open_risk_money >= 0.0)) return false;
       if(!(max_positions >= 0))    return false;
-      if(!(max_margin_pct >= 0.0) || max_margin_pct > 1.0) return false;
-      if(!(max_spread_points >= 0.0)) return false;
-      if(!(min_rr >= 0.0)) return false;
-      if(!(max_daily_loss_money >= 0.0)) return false;
+      if(!MathIsValidNumber(max_margin_pct) || !(max_margin_pct >= 0.0) || max_margin_pct > 1.0) return false;
+      if(!MathIsValidNumber(max_spread_points) || !(max_spread_points >= 0.0)) return false;
+      if(!MathIsValidNumber(min_rr) || !(min_rr >= 0.0)) return false;
+      if(!MathIsValidNumber(max_daily_loss_money) || !(max_daily_loss_money >= 0.0)) return false;
       if(!(entry_slippage_buffer_points >= 0)) return false;
       if(!(dup_window_bars >= 0))  return false;
       if(!(cooldown_bars >= 0))    return false;

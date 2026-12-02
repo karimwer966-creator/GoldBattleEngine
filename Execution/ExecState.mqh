@@ -49,9 +49,16 @@ public:
    void   SetName(const string n) { m_name = n; }
    string Name() const { return m_name; }
 
+   // A persisted floor is usable only for a nonnegative bar and exact active
+   // execution configuration. This is a checksum gate, not broker recovery.
+   static bool MatchesConfig(const long last_bar, const ulong stored_fp, const ulong active_fp)
+   {
+      return last_bar >= 0 && stored_fp != 0 && active_fp != 0 && stored_fp == active_fp;
+   }
+
    bool Save(const long last_bar, const ulong identity, const ulong fp_exec) const
    {
-      if(m_name == "") return false;
+      if(m_name == "" || last_bar < 0 || fp_exec == 0) return false;
       ExecStateBlob b;
       b.Reset();
       b.magic = GBE_EXEC_STATE_MAGIC;
@@ -85,7 +92,7 @@ public:
       if(!ok) return false;
       if(b.magic != GBE_EXEC_STATE_MAGIC) return false;
       if(b.version != GBE_EXEC_STATE_VERSION) return false;
-      if(b.last_bar < 0) return false;
+      if(b.last_bar < 0 || b.fp_exec == 0) return false;
 
       last_bar = b.last_bar;
       identity = b.last_identity;

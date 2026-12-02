@@ -70,6 +70,8 @@ void MkIntegrationAcct(AccountSnapshot &a)
    a.margin_free = 10000.0;
    a.margin_required = 0.0;
    a.open_positions = 0;
+   a.open_risk_money = 0.0;
+   a.open_risk_unknown = 0;
    a.server_time = TI0;
 }
 
@@ -187,13 +189,10 @@ void RunChain(ChainOut &o, const bool risk_enabled, const bool exec_enabled,
       rq.price = dr.price;
       rq.level_price = dr.price;
       rq.bar_time = dr.bar_time;
+      rq.story_first_id = dr.story_first_id;
+      rq.story_last_id = dr.story_last_id;
       rq.evidence_count = dr.evidence_count;
       for(int k = 0; k < dr.evidence_count; k++) rq.evidence[k] = dr.evidence[k];
-      if(dr.evidence_count > 0)
-      {
-         rq.story_first_id = dr.evidence[0];
-         rq.story_last_id = dr.evidence[dr.evidence_count - 1];
-      }
 
       risk.Evaluate(rq, spec, acct);
       RiskResult rr = risk.Result();
@@ -322,7 +321,7 @@ void IntegrationShape(const ENUM_GBE_EVENT_TYPE first,  const ENUM_GBE_SIDE side
 
    MarketEvent e;
    e.Reset();
-   e.id = 1;
+   e.id = (ulong)(bar / 300) * 2 + 1; // stable and unique story identity across fixtures
    e.time = bar - 300;
    e.tf = PERIOD_H1;
    e.price = price;
@@ -332,7 +331,7 @@ void IntegrationShape(const ENUM_GBE_EVENT_TYPE first,  const ENUM_GBE_SIDE side
    e.source = GBE_SRC_TEST;
    CHECK(story.OnEvent(e));
 
-   e.id = 2;
+   e.id++;
    e.time = bar;
    e.type = second;
    e.side = side2;
@@ -355,6 +354,8 @@ void IntegrationShape(const ENUM_GBE_EVENT_TYPE first,  const ENUM_GBE_SIDE side
    rq.price = dr.price;
    rq.level_price = dr.price;
    rq.bar_time = dr.bar_time;
+   rq.story_first_id = dr.story_first_id;
+   rq.story_last_id = dr.story_last_id;
    rq.evidence_count = dr.evidence_count;
    for(int k = 0; k < dr.evidence_count; k++) rq.evidence[k] = dr.evidence[k];
 

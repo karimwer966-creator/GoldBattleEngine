@@ -6,6 +6,7 @@
 #include "../Execution/Gateway.mqh"
 #include "../Execution/TradeExecutor.mqh"
 #include "../Execution/ExecLedger.mqh"
+#include "../Execution/ExecState.mqh"
 #include "../Execution/RealGateway.mqh"
 #include "TestFramework.mqh"
 
@@ -283,6 +284,14 @@ void TestTradeResults()
 void TestRestartFloor()
 {
    Print("-- Recon: a resumed session cannot re-process an old bar");
+
+   // The stored floor is accepted only for a valid bar and exact, nonzero
+   // fingerprints. A matching checksum still does not restore broker state.
+   CHECK(CExecStateStore::MatchesConfig(0, 0xA1, 0xA1));
+   CHECK(CExecStateStore::MatchesConfig(42, 0xA1, 0xA1));
+   CHECK(!CExecStateStore::MatchesConfig(-1, 0xA1, 0xA1));
+   CHECK(!CExecStateStore::MatchesConfig(42, 0, 0));
+   CHECK(!CExecStateStore::MatchesConfig(42, 0xA1, 0xB2));
 
    CDryRunGateway gw;
    ExecParams p;
