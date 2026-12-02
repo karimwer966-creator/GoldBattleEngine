@@ -339,6 +339,7 @@ void TestDecisionFilters()
       d.OnBar(TD0 + 600, s, c);            // bar 0: setup
       DecisionResult r0 = d.Result();
       CHECK(r0.has_setup);
+      CHECK(s.OnEvent(DAtk(TD0 + 900, PERIOD_H1, 101.0))); // a distinct active setup
       d.OnBar(TD0 + 900, s, c);            // bar 1: inside cooldown
       DecisionResult r = d.Result();
       CHECK(!r.has_setup && r.reason == GBE_DEC_R_COOLDOWN);
@@ -367,7 +368,41 @@ void TestDecisionFilters()
    }
 }
 
-// ---------------- 5. evidence ----------------
+// ---------------- 5. stable setup identity and repeated M5 bars ----------------
+void TestDecisionSetupIdentity()
+{
+   Print("-- Decision: one emission per active story state; explicit story identity");
+   CStoryEngine s;
+   CHECK(MkStoryEng(s));
+   CHECK(s.OnEvent(DAtk(TD0 + 300)));
+   StoryBattle story_before;
+   story_before.Reset();
+   CHECK(s.At(0, story_before));
+
+   ControlResult c = MkCtrl(GBE_CONTROL_CONTESTED, 0.0);
+   CDecisionEngine d;
+   CHECK(MkDecEng(d, true, GBE_DEC_BUY, GBE_DEC_SELL, false, 1, 1, 0));
+   d.OnBar(TD0 + 600, s, c);
+   DecisionResult first = d.Result();
+   CHECK(first.has_setup && first.decision == GBE_SELL);
+   CHECK(first.story_first_id == story_before.first_id);
+   CHECK(first.story_last_id == story_before.last_id);
+
+   d.OnBar(TD0 + 900, s, c); // identical active story, next M5 bar
+   DecisionResult repeated = d.Result();
+   CHECK(!repeated.has_setup && repeated.reason == GBE_DEC_R_DUPLICATE_SETUP);
+   CHECK(d.Setups() == 1 && d.Sells() == 1);
+
+   CHECK(s.OnEvent(DBrk(TD0 + 1200))); // a different state of the same story may emit once
+   d.OnBar(TD0 + 1200, s, c);
+   DecisionResult broken = d.Result();
+   CHECK(broken.has_setup && broken.decision == GBE_BUY && broken.story_broken);
+   d.OnBar(TD0 + 1500, s, c);
+   CHECK(!d.Result().has_setup && d.Result().reason == GBE_DEC_R_DUPLICATE_SETUP);
+   CHECK(d.Setups() == 2);
+}
+
+// ---------------- 6. evidence ----------------
 void TestDecisionEvidence()
 {
    Print("-- Decision: cited evidence ids");
@@ -706,6 +741,7 @@ void OnStart()
    TestDecisionPolicyMapping();
    TestDecisionRanking();
    TestDecisionFilters();
+   TestDecisionSetupIdentity();
    TestDecisionEvidence();
    TestDecisionDeterminism();
    TestDecisionCoherence();

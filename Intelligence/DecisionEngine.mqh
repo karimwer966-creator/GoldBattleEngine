@@ -52,9 +52,10 @@
 // Must be raised whenever Decision logic changes its results.
 // 1 = first version: ranking + input-driven policy + filters + evidence.
 // 2 = + structural coherence gate + allowed-direction filter (two new inputs).
-#define GBE_DECISION_LOGIC_VERSION 2
+// 3 = suppress repeated emissions for the same active story state; carry explicit story IDs.
+#define GBE_DECISION_LOGIC_VERSION 3
 #define GBE_DEC_EVIDENCE            8   // capacity, not a tunable
-#define GBE_DEC_REASONS            12   // number of ENUM_GBE_DEC_REASON values
+#define GBE_DEC_REASONS            14   // number of ENUM_GBE_DEC_REASON values
 
 // The ONLY place a direction can come from. NO_SIGNAL is inert.
 enum ENUM_GBE_DEC_POLICY
@@ -86,8 +87,10 @@ enum ENUM_GBE_DEC_REASON
    GBE_DEC_R_CAPACITY        = 7,
    GBE_DEC_R_POLICY_BROKEN   = 8,   // policy consulted for a broken story
    GBE_DEC_R_POLICY_UNBROKEN = 9,   // policy consulted for an unbroken story
-   GBE_DEC_R_INCOHERENT      = 10,  // policy direction contradicts the level's geometry
-   GBE_DEC_R_DIRECTION_BLOCKED = 11 // resolved direction is not allowed in this mode
+   GBE_DEC_R_INCOHERENT        = 10,  // policy direction contradicts the level's geometry
+   GBE_DEC_R_DIRECTION_BLOCKED = 11, // resolved direction is not allowed in this mode
+   GBE_DEC_R_DUPLICATE_SETUP   = 12, // same active story state already emitted this session
+   GBE_DEC_R_SETUP_ID_UNKNOWN  = 13  // no stable source event ID: refuse the candidate
 };
 
 struct DecisionParams
@@ -137,6 +140,8 @@ struct DecisionResult
    datetime          bar_time;
    datetime          story_first_time;
    datetime          story_last_time;
+   ulong             story_first_id;
+   ulong             story_last_id;
    int               story_events;
    int               story_breaks;
    int               story_rejections;
@@ -159,6 +164,8 @@ struct DecisionResult
       bar_time = 0;
       story_first_time = 0;
       story_last_time = 0;
+      story_first_id = 0;
+      story_last_id = 0;
       story_events = 0;
       story_breaks = 0;
       story_rejections = 0;
@@ -184,6 +191,10 @@ private:
    long           m_sell;
    long           m_reason[GBE_DEC_REASONS];
    long           m_last_setup_bar;   // -1 = none yet
+   // Per active StoryEngine slot: state bit 0=UNBROKEN emitted, bit 1=BROKEN emitted.
+   // Story first_id changes when a slot is reused, resetting the state mask.
+   ulong          m_setup_first_id[GBE_STORY_MAX_ACTIVE];
+   uchar          m_setup_state_mask[GBE_STORY_MAX_ACTIVE];
    ulong          m_fp;
 
    int TfIndex(const ENUM_TIMEFRAMES tf) const
@@ -239,6 +250,9 @@ private:
       MixU((ulong)(uint)m_result.reason);
       MixU((ulong)(uint)(TfIndex(m_result.tf) + 1));
       MixU((ulong)(uint)(m_result.kind + 2));
+      MixU(m_result.story_first_id);
+      MixU(m_result.story_last_id);
+      MixU(m_result.story_broken ? (ulong)1 : (ulong)0);
       MixU((ulong)m_setups);
       MixU((ulong)m_bars);
    }
@@ -307,6 +321,8 @@ public:
       m_sell = 0;
       ArrayInitialize(m_reason, 0);
       m_last_setup_bar = -1;
+      ArrayInitialize(m_setup_first_id, 0);
+      ArrayInitialize(m_setup_state_mask, 0);
       ResetHash();
    }
 
@@ -327,18 +343,21 @@ public:
       // --- candidate scan: bounded by capacity, no allocation, no slot-order bias
       StoryBattle best;
       best.Reset();
+      int best_slot = -1;
       bool have = false;
       for(int i = 0; i < story.Capacity(); i++)
       {
          StoryBattle c;
          c.Reset();
          if(!story.At(i, c)) continue;
-         if(!have || Better(c, best)) { best = c; have = true; }
+         if(!have || Better(c, best)) { best = c; best_slot = i; have = true; }
       }
       if(!have)                            { EndBar(GBE_DEC_R_NO_STORY); return; }
 
       m_result.story_first_time = best.first_time;
       m_result.story_last_time = best.last_time;
+      m_result.story_first_id = best.first_id;
+      m_result.story_last_id = best.last_id;
       m_result.story_events = best.events;
       m_result.story_breaks = best.breaks;
       m_result.story_rejections = best.rejections;
@@ -388,7 +407,13 @@ public:
          if(!agree)                        { EndBar(GBE_DEC_R_CONTROL_CONFLICT); return; }
       }
 
-      if(m_p.max_candidates < 1)           { EndBar(GBE_DEC_R_CAPACITY); return; }   // 0 = muted by config
+      if(best_slot < 0 || best_slot >= GBE_STORY_MAX_ACTIVE || best.first_id == 0)
+                                             { EndBar(GBE_DEC_R_SETUP_ID_UNKNOWN); return; }
+      const uchar state_bit = best.broken ? (uchar)2 : (uchar)1;
+      const uchar prior_states = (m_setup_first_id[best_slot] == best.first_id)
+                                 ? m_setup_state_mask[best_slot] : (uchar)0;
+      if((prior_states & state_bit) != 0)    { EndBar(GBE_DEC_R_DUPLICATE_SETUP); return; }
+      if(m_p.max_candidates < 1)             { EndBar(GBE_DEC_R_CAPACITY); return; }   // 0 = muted by config
 
       // --- a candidate exists
       m_result.has_setup = true;
@@ -398,6 +423,12 @@ public:
       m_setups++;
       if(m_result.decision == GBE_BUY) m_buy++; else m_sell++;
       m_last_setup_bar = m_bars - 1;
+      if(m_setup_first_id[best_slot] != best.first_id)
+      {
+         m_setup_first_id[best_slot] = best.first_id;
+         m_setup_state_mask[best_slot] = 0;
+      }
+      m_setup_state_mask[best_slot] |= state_bit;
 
       // --- evidence: the story's boundary ids plus Control's carried ids
       ulong ev[GBE_DEC_EVIDENCE];

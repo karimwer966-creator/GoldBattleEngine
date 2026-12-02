@@ -50,6 +50,26 @@ void MkExec(ExecParams &p, const bool enabled = true, const int gw = GBE_GW_DRYR
    p.dedup_bars = dedup;
 }
 
+class CSendCounterGateway : public CGBE_Gateway
+{
+private:
+   int m_sends;
+public:
+   CSendCounterGateway() { m_sends = 0; }
+   virtual int Kind() const { return GBE_GW_DRYRUN; }
+   virtual string Name() const { return "send-counter-test"; }
+   virtual bool Send(const OrderIntent &in, GatewayAck &ack)
+   {
+      m_sends++;
+      ack.Reset();
+      ack.ok = true;
+      ack.ticket = (ulong)m_sends;
+      ack.fill_price = in.price;
+      return true;
+   }
+   int Sends() const { return m_sends; }
+};
+
 int LastExecReason(CTradeExecutor &x)
 {
    return x.LastReason();
@@ -82,11 +102,13 @@ void TestExecInert()
    MkExec(p, true);
    CHECK(x.Init(p));
    RiskResult no = MkRisk(false);
-   x.OnBar(no, gw, 1234);
+   CSendCounterGateway spy;
+   x.OnBar(no, spy, 1234);
    CHECK(LastExecReason(x) == GBE_EXEC_R_NO_APPROVAL);
    CHECK(x.Intents() == 0);
+   CHECK(spy.Sends() == 0); // rejected RiskResult cannot reach any gateway Send
 
-   PrintFormat("   open=%d filled=%I64d", gw.OpenCount(), x.Filled());
+   PrintFormat("   open=%d filled=%I64d gateway_sends=%d", gw.OpenCount(), x.Filled(), spy.Sends());
 }
 
 // ---------------- 2. parameters ----------------
