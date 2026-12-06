@@ -34,6 +34,30 @@ private:
    int         m_jhead;         // next write slot
    long        m_overwritten;   // writes that replaced an older slot
    long        m_bars;
+   // Phase 3 close-path accounting. A closed position is not a transaction
+   // state, so it is counted separately from Filled/Rejected.
+   long        m_closed;
+   long        m_close_sl;
+   long        m_close_tp;
+   long        m_close_timeout;
+   long        m_close_failed;
+
+   // F1: a close REQUESTED but not yet CONFIRMED.
+   //
+   // Empty by construction on dryrun: ClosePosition is synchronous and Settle()
+   // releases the slot before CloseAt() returns. On the real path a close is
+   // asynchronous -- ClosePosition returns as soon as the order is SENT, and the
+   // position stays on the broker's book until OnTradeTransaction confirms the
+   // closing deal. During that window OpenCount() still says 1, so without this
+   // guard a new intent could be approved against capacity about to be freed:
+   // an effective max_open of 2.
+   //
+   // inflight_ticket is the idempotency key (a ticket is recorded once);
+   // inflight_until is a deadline so a confirmation that never arrives cannot
+   // block the executor forever.
+   ulong       m_inflight_ticket[GBE_EXEC_REGISTRY_CAP];
+   long        m_inflight_until[GBE_EXEC_REGISTRY_CAP];
+   long        m_close_unconfirmed;   // in-flight closes that expired unconfirmed
    long        m_bar_base;      // offset so a resumed session keeps counting
    long        m_intents;       // intents handed to a gateway
    long        m_filled;
@@ -376,6 +400,88 @@ public:
    }
 
    // ---------------------------------------------------------------------
+   // F1: the in-flight close ledger.
+   //
+   // MarkInflight() is idempotent: a ticket already recorded (same ticket in any
+   // slot) is NOT added twice, so a second close request for the same ticket
+   // cannot inflate the count the MAX_OPEN gate reads.
+   //
+   // ClearInflight() removes exactly one entry, and only that ticket.
+   // ---------------------------------------------------------------------
+   void MarkInflight(const ulong ticket, const long bar)
+   {
+      if(ticket == 0) return;
+      // already recorded? then this is a repeat request for the same ticket:
+      // extend nothing, count nothing.
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+         if(m_inflight_ticket[i] == ticket) return;
+
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+      {
+         if(m_inflight_ticket[i] != 0) continue;
+         m_inflight_ticket[i] = ticket;
+         // Deadline: a few timeout windows, so a lost confirmation eventually
+         // stops consuming capacity. Generous on purpose -- expiring early is
+         // the dangerous direction, since it would let a second intent in while
+         // the first position is still genuinely open.
+         const long span = (m_p.timeout_bars > 0) ? (long)m_p.timeout_bars : 1;
+         m_inflight_until[i] = bar + span * 3;
+         return;
+      }
+      // Ledger full: fail closed. Do NOT silently skip the mark, or capacity
+      // would be under-counted. The registry cap is the same size, so this can
+      // only happen if every slot is already in flight.
+      m_close_unconfirmed++;
+   }
+
+   bool ClearInflight(const ulong ticket)
+   {
+      if(ticket == 0) return false;
+      bool cleared = false;
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+      {
+         if(m_inflight_ticket[i] != ticket) continue;
+         m_inflight_ticket[i] = 0;
+         m_inflight_until[i] = 0;
+         cleared = true;
+         break;
+      }
+      return cleared;
+   }
+
+   int InflightCount() const
+   {
+      int n = 0;
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++) if(m_inflight_ticket[i] != 0) n++;
+      return n;
+   }
+
+   bool IsInflight(const ulong ticket) const
+   {
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+         if(m_inflight_ticket[i] == ticket) return true;
+      return false;
+   }
+
+   // A deadline that has passed releases the slot WITHOUT claiming the position
+   // is closed: the count is adjusted but m_close_unconfirmed records that the
+   // broker never answered. Expiring is not the same as confirming.
+   int ExpireInflight(const long bar)
+   {
+      int n = 0;
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+      {
+         if(m_inflight_ticket[i] == 0) continue;
+         if(m_inflight_until[i] > bar) continue;
+         m_inflight_ticket[i] = 0;
+         m_inflight_until[i] = 0;
+         m_close_unconfirmed++;
+         n++;
+      }
+      return n;
+   }
+
+   // ---------------------------------------------------------------------
    // Phase 3 / F-03: close management. The gap this fills.
    //
    // ExpireOld() above only ages UNFILLED reservations (PENDING/SENT/ACCEPTED).
@@ -432,9 +538,25 @@ public:
    // confirms the position is no longer open.
    bool CloseAt(const ulong ticket, const ENUM_GBE_CLOSE_REASON why, CGBE_Gateway &gw)
    {
+      // Marked BEFORE the call, because on the real path the position is still
+      // open when ClosePosition returns. MarkInflight is idempotent, so a
+      // repeated attempt for the same ticket does not inflate the count.
+      MarkInflight(ticket, m_bars > 0 ? (m_bar_base + m_bars - 1) : 0);
+
       GatewayAck ack;
       ack.Reset();
-      if(gw.ClosePosition(ticket, why, ack))
+      const bool ok = gw.ClosePosition(ticket, why, ack);
+      if(ok)
+      {
+         // Synchronous confirmation (the dryrun gateway releases the slot inside
+         // ClosePosition, and CRealGateway's Preflight path would have sent a
+         // real order whose confirmation arrives later). If the gateway no longer
+         // reports the position as open, the release already happened -- clear
+         // the mark here so a synchronous close never lingers as in-flight.
+         int d = 0; double sl2 = 0.0, tp2 = 0.0, px2 = 0.0; long ob = -1;
+         if(!gw.OpenPositionOf(ticket, d, sl2, tp2, px2, ob)) ClearInflight(ticket);
+      }
+      if(ok)
       {
          m_closed++;
          if(why == GBE_CLOSE_SL)      m_close_sl++;
@@ -472,6 +594,7 @@ public:
       m_last = -1;
       m_reg.ReleaseTerminal();     // only reservations that are provably finished
       ExpireOld(bar, gw);
+      ExpireInflight(bar);                       // F1: a lost confirmation must not block forever
       ManageOpenPositions(bar, gw, bid, ask);
 
       // The intent is a byte-for-byte copy of the approved risk result.
@@ -509,9 +632,13 @@ public:
       // MAX_OPEN counts the LARGER of the broker's own view and the registry's
       // unresolved reservations. The diagnostic journal is never consulted, and
       // the gateway keeps its own independent check as a second layer.
+      // F1: an in-flight close still occupies capacity. Without this term a
+      // close requested on this bar would free a slot in the broker's view
+      // before the broker confirmed it, allowing an effective max_open+1.
       const int reg_open = m_reg.OpenCount();
       const int gw_open  = gw.OpenCount();
-      const int open_now = (reg_open > gw_open) ? reg_open : gw_open;
+      const int inflight = InflightCount();
+      const int open_now = ((reg_open > gw_open) ? reg_open : gw_open) + inflight;
       if(open_now >= m_p.max_open)                      { EndBar(GBE_EXEC_R_MAX_OPEN); return; }
       if(DuplicateFound(in, bar))                       { EndBar(GBE_EXEC_R_DUPLICATE_INTENT); return; }
       if(m_reg.FindByIdentity(in.identity) >= 0)        { EndBar(GBE_EXEC_R_DUPLICATE_INTENT); return; }
@@ -614,7 +741,19 @@ public:
       const int why = (st == GBE_TXN_FILLED || st == GBE_TXN_PARTIAL) ? GBE_EXEC_R_OK
                     : (st == GBE_TXN_UNKNOWN) ? GBE_EXEC_R_UNKNOWN_OUTCOME
                     : GBE_EXEC_R_GATEWAY_REFUSED;
-      if(!ApplyState(i, st, why, price, false)) return false;
+      if(!ApplyState(i, st, why, price, false))
+      {
+         // F1: even when the state was already final, a retcode that proves the
+         // position is done releases the in-flight mark. ClearInflight removes
+         // exactly one entry and only for this ticket, so a duplicate
+         // notification clears nothing extra.
+         if(st == GBE_TXN_FILLED || st == GBE_TXN_REJECTED || st == GBE_TXN_EXPIRED)
+            ClearInflight(ticket);
+         return false;
+      }
+      // F1: a broker confirmation for this ticket releases the in-flight mark.
+      if(st == GBE_TXN_FILLED || st == GBE_TXN_REJECTED || st == GBE_TXN_EXPIRED)
+         ClearInflight(ticket);
       m_last = JournalSlotOf(e);
       m_last_reason = why;
       MixBar();
@@ -740,6 +879,8 @@ public:
    long  ClosedByTp()      const { return m_close_tp; }
    long  ClosedByTimeout() const { return m_close_timeout; }
    long  CloseFailed()     const { return m_close_failed; }
+   int   CloseInflight()   const { return InflightCount(); }
+   long  CloseUnconfirmed() const { return m_close_unconfirmed; }
    // G1 as a predicate rather than a printed opinion: the gateway must hold no
    // position at the end of a run.
    bool  NoDanglingPositions(CGBE_Gateway &gw) const { return gw.OpenCount() == 0; }

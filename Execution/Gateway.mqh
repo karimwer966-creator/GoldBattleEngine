@@ -294,6 +294,41 @@ public:
       return true;
    }
 
+   // 4d: dryrun reconciliation. The persisted file IS the truth here, because
+   // there is no broker to ask. Capacity is NOT restored from a saved counter --
+   // that is what would drift. Instead every slot is re-adopted as OPEN and
+   // m_open_count is recomputed by counting them, so the counter cannot disagree
+   // with the slots that justify it.
+   void RestoreOpen(const ulong ticket, const int direction, const double sl,
+                    const double tp, const double price, const long open_bar)
+   {
+      if(ticket == 0) return;
+      const int existing = SlotOf(ticket);
+      if(existing >= 0 && m_state[existing] == GBE_SIM_OPEN) return;   // already live
+      int idx = (existing >= 0) ? existing : PickFreeSlot();
+      if(idx < 0) return;                                              // full: refuse, do not forget
+      if(idx == m_n) m_n++;
+      m_ticket[idx] = ticket;
+      m_price[idx]  = price;
+      m_sl[idx]     = sl;
+      m_tp[idx]     = tp;
+      m_dir[idx]    = direction;
+      m_bar[idx]    = open_bar;
+      m_state[idx]  = GBE_SIM_OPEN;
+      // Next ticket must stay ahead of any adopted ticket, or a new Send() could
+      // collide with a restored one.
+      if(ticket >= m_next_ticket) m_next_ticket = ticket + 1;
+      RecountOpen();
+   }
+
+   // The counter is derived, never incremented by hand during a restore.
+   void RecountOpen()
+   {
+      int n = 0;
+      for(int i = 0; i < m_n; i++) if(m_state[i] == GBE_SIM_OPEN) n++;
+      m_open_count = n;
+   }
+
    // Tickets this gateway currently holds open, for the close loop to iterate.
    int OpenTickets(ulong &out[], const int max_n) const
    {

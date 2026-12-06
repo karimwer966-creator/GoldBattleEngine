@@ -19,7 +19,32 @@
 // is additionally pinned by DealFormatShape(), which fails if the emitted text
 // stops starting with "sim_close".
 
-const ushort SEP = '|';   // StringSplit takes a ushort separator, not a char
+// F2: StringSplit is NOT used. Its exact MQL5 signature could not be verified
+// in the authoring environment (no terminal, no mq5 documentation offline), and
+// an unverified API in a test that cannot even be compiled is worse than no
+// test at all. This hand-rolled splitter has no dependency beyond StringFind.
+//
+// Splits on the exact two-character sequence " | ", which is the separator the
+// log lines actually use (spaces are part of it, so "a=1|b=2" would NOT split --
+// deliberate, since the format is documented with spaces).
+int SplitFields(const string text, string &out[])
+{
+   ArrayResize(out, 0);
+   int n = 0;
+   int start = 0;
+   const int len = StringLen(text);
+   while(start <= len)
+   {
+      const int hit = StringFind(text, " | ", start);
+      const string piece = (hit < 0) ? StringSubstr(text, start)
+                                     : StringSubstr(text, start, hit - start);
+      ArrayResize(out, n + 1);
+      out[n++] = piece;
+      if(hit < 0) break;
+      start = hit + 3;                    // skip " | "
+   }
+   return n;
+}
 
 // The rule from docs/DEAL_FORMAT.md: a field's KEY is the text before the first
 // '='; a field with no '=' is a bare token. Shape B's first field must be a bare
@@ -98,8 +123,8 @@ void TestParserRuleSeparatesShapes()
    // Shape B (simulated): Execution/Gateway.mqh:117
    const string sim    = "sim_close | order=7 | ticket=7 | reason=CLOSED_BY_TIMEOUT | price=2001.50000 | volume=simulated | open_after=0";
 
-   string a[]; const int na = StringSplit(broker, SEP, a);
-   string b[]; const int nb = StringSplit(sim, SEP, b);
+   string a[]; const int na = SplitFields(broker, a);
+   string b[]; const int nb = SplitFields(sim, b);
 
    CHECK(na >= 5);
    CHECK(nb >= 7);
@@ -160,7 +185,8 @@ void TestEmittedShape()
 
    // Split the real line and confirm field 0 is the bare token.
    string parts[];
-   const int n = StringSplit(StringSubstr(line, 7), SEP, parts);   // drop "[DEAL] "
+   // drop the "[DEAL] " prefix (7 chars) so field 0 is the discriminator
+   const int n = SplitFields(StringSubstr(line, 7), parts);
    CHECK(n >= 7);
    CHECK(Trim(parts[0]) == "sim_close");
    CHECK(KeyOf(Trim(parts[0])) == "sim_close");
@@ -169,7 +195,7 @@ void TestEmittedShape()
    const string bline = StringFormat("[DEAL] order=%I64u | deal=%I64u | price=%.5f | volume=%.2f | result=%s",
                                      (ulong)123456789, (ulong)987654321, 2000.25, 0.10, "APPLIED");
    string bparts[];
-   const int bn = StringSplit(StringSubstr(bline, 7), SEP, bparts);
+   const int bn = SplitFields(StringSubstr(bline, 7), bparts);
    CHECK(bn >= 5);
    CHECK(Trim(bparts[0]) != "sim_close");
    CHECK(KeyOf(Trim(bparts[0])) == "order");
@@ -184,7 +210,7 @@ void TestUnmatchedShape()
    const string line = StringFormat("[DEAL] UNMATCHED_DEAL | order=%I64u | deal=%I64u | no reservation holds this order ticket",
                                     (ulong)0, (ulong)987654321);
    string p[];
-   const int n = StringSplit(StringSubstr(line, 7), SEP, p);
+   const int n = SplitFields(StringSubstr(line, 7), p);
    CHECK(n >= 3);
    CHECK(Trim(p[0]) == "UNMATCHED_DEAL");
    CHECK(KeyOf(Trim(p[0])) == "UNMATCHED_DEAL");

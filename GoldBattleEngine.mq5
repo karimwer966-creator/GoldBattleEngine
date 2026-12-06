@@ -165,6 +165,12 @@ CStoryEngine              g_story;
 CDecisionEngine           g_decision;
 CRiskManager              g_risk;
 CRiskAdapter              g_risk_adapter;
+// 4b: set only once init has fully succeeded. MQL5 calls OnDeinit even after a
+// failed OnInit, so without this a refused start would overwrite a good state
+// file with a fresh unseeded one -- destroying the very floor that protects the
+// next restart.
+bool                      g_init_complete = false;
+
 CDryRunGateway            g_gw_mock;     // البوابة الوحيدة المستخدمة في هذه النسخة
 CRealGateway              g_gw_real;     // كاملة ومقفلة
 CTradeExecutor            g_exec;
@@ -1603,7 +1609,8 @@ int OnInit()
          long  lb = -1;
          ulong id = 0;
          ulong fp = 0;
-         if(g_exec_state.Load(lb, id, fp))
+         ExecStateSlot restored[];
+         if(g_exec_state.Load(lb, id, fp, restored))
          {
             if(CExecStateStore::MatchesConfig(lb, fp, g_fp_exec))
             {
@@ -1611,6 +1618,42 @@ int OnInit()
                restart_state_valid = true;
                PrintFormat("[EXEC] restart state loaded | floor bar=%I64d | identity=%s | exec config=%s",
                            lb, GBE_Hex64(id), GBE_Hex64(fp));
+
+               // 4c/4d: reconcile the persisted positions.
+               //
+               // The broker is the source of truth where one exists, so on the
+               // real path a persisted ticket that the broker no longer has is
+               // CLOSED_BY_RECOVERY -- it is not re-adopted from a file. On
+               // dryrun there is no broker, so the file IS the truth and each
+               // slot is re-adopted; m_open_count is then recomputed from the
+               // slots, never restored from a saved counter.
+               int adopted = 0, recovered = 0, skipped = 0;
+               for(int i = 0; i < ArraySize(restored); i++)
+               {
+                  if(restored[i].ticket == 0) { skipped++; continue; }
+                  if(g_exec_real)
+                  {
+                     int d = 0; double sl = 0.0, tp = 0.0, px = 0.0; long ob = -1;
+                     if(g_gw_real.OpenPositionOf(restored[i].ticket, d, sl, tp, px, ob))
+                     {
+                        adopted++;
+                        continue;
+                     }
+                     recovered++;      // broker does not have it: it ended while we were down
+                     PrintFormat("[DEAL] recovery_close | ticket=%I64u | reason=CLOSED_BY_RECOVERY | the broker no longer holds this position",
+                                 restored[i].ticket);
+                     continue;
+                  }
+                  g_gw_mock.RestoreOpen(restored[i].ticket, restored[i].direction,
+                                        restored[i].sl, restored[i].tp,
+                                        0.0, restored[i].open_bar);
+                  adopted++;
+               }
+               PrintFormat("[EXEC] restart positions | persisted=%d adopted=%d closed_by_recovery=%d skipped=%d | gateway_open=%d",
+                           ArraySize(restored), adopted, recovered, skipped,
+                           g_exec_real ? g_gw_real.OpenCount() : g_gw_mock.OpenCount());
+               if(skipped > 0)
+                  PrintFormat("[EXEC] restart positions: %d persisted slot(s) had no ticket and were ignored", skipped);
             }
             else
             {
@@ -1752,6 +1795,7 @@ int OnInit()
    PrintFormat("[SAFETY] refusal vocabulary | order-level (GBE_EXEC_R_* named in [EXEC] lines): DISABLED, NO_APPROVAL, NOT_CONFIGURED, BAD_INTENT, GATEWAY_REFUSED, GATEWAY_NOT_IMPLEMENTED, GATEWAY_MISMATCH, MAX_OPEN, DUPLICATE_INTENT, ID_EXHAUSTED, TIMEOUT, KILL_SWITCH, REAL_SEND_LOCKED, TRADE_NOT_ALLOWED, NOT_DEMO, SYMBOL_TRADE_DISABLED, UNKNOWN_OUTCOME, IDENTITY_REPLAY, PREFLIGHT_FAILED, REGISTRY_FULL, RECOVERY_NOT_SUPPORTED | situation-level ([DATA]/[DEAL]/[RISK] lines): INVALID_MARKET_DATA, INSUFFICIENT_HISTORY, UNMATCHED_DEAL, DAILY_LOSS_UNKNOWN | REAL account: BLOCKED (no input can authorize a real send) | account demo=%s | release lock=%s",
                ((AccountInfoInteger(ACCOUNT_TRADE_MODE) == (long)ACCOUNT_TRADE_MODE_DEMO) ? "yes" : "no"),
                InpExecReleaseLock ? "ON" : "OFF");
+   g_init_complete = true;      // only now may OnDeinit overwrite the state file
    return INIT_SUCCEEDED;
 }
 
@@ -2182,15 +2226,43 @@ void OnDeinit(const int reason)
          PrintFormat("[EXEC] reason_count | reason=%s count=%I64d",
                      ExecReasonName(reason), g_exec.ReasonCount(reason));
    }
-   if(g_exec_on && InpExecPersistState)
+   if(g_exec_on && InpExecPersistState && g_init_complete)
    {
       Transaction tx;
       tx.Reset();
       const bool has = g_exec.JournalAt(0, tx);
       const long lb = g_exec.BarAbs();          // absolute bar, not Bars()-1 (session-local)
       const ulong id = has ? tx.identity : (ulong)0;
-      if(g_exec_state.Save(lb, id, g_fp_exec))
-         PrintFormat("[EXEC] restart state saved | floor bar=%I64d | identity=%s | file=%s", lb, GBE_Hex64(id), InpExecStateFile);
+
+      // 4a: persist every position that is still OPEN. Closed ones are dropped
+      // rather than stored with a marker, so a stale file cannot resurrect a
+      // finished trade.
+      ExecStateSlot slots[];
+      ArrayResize(slots, 0);
+      int slot_n = 0;
+      if(g_exec_on)
+      {
+         CGBE_Gateway *gw = g_exec_real ? (CGBE_Gateway*)&g_gw_real : (CGBE_Gateway*)&g_gw_mock;
+         ulong live[];
+         const int ln = gw.OpenTickets(live, GBE_EXEC_STATE_SLOT_CAP);
+         for(int i = 0; i < ln; i++)
+         {
+            int d = 0; double sl = 0.0, tp = 0.0, px = 0.0; long ob = -1;
+            if(!gw.OpenPositionOf(live[i], d, sl, tp, px, ob)) continue;
+            ArrayResize(slots, slot_n + 1);
+            slots[slot_n].Reset();
+            slots[slot_n].ticket    = live[i];
+            slots[slot_n].gw_kind   = g_exec_real ? GBE_GW_REAL : GBE_GW_DRYRUN;
+            slots[slot_n].direction = d;
+            slots[slot_n].sl        = sl;
+            slots[slot_n].tp        = tp;
+            slots[slot_n].open_bar  = ob;
+            slots[slot_n].state     = (int)GBE_SIM_OPEN;
+            slot_n++;
+         }
+      }
+      if(g_exec_state.Save(lb, id, g_fp_exec, slots, slot_n))
+         PrintFormat("[EXEC] restart state saved | floor bar=%I64d | identity=%s | open_positions=%d | file=%s", lb, GBE_Hex64(id), slot_n, InpExecStateFile);
       else
          PrintFormat("[EXEC] restart state NOT saved (file=%s, err=%d)", InpExecStateFile, GetLastError());
    }

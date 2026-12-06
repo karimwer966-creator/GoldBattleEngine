@@ -208,6 +208,63 @@ void TestCloseAccounting()
    CHECK(x.CloseFailed() == 0);
 }
 
+// ---------------------------------------------------------------------------
+// F3: the PRODUCTION default (12), not just the 2 used above.
+// ---------------------------------------------------------------------------
+// Opened on bar 0 with timeout_bars = 12. Bars 1..11 are age 1..11 < 12 and must
+// NOT close. Bar 12 is age 12 >= 12 and must close exactly once.
+//
+// The two off-by-one errors this rules out:
+//   age >   timeout  -> would close on bar 13 (one bar too late)
+//   age >= timeout-1 -> would close on bar 11 (one bar too early)
+void TestTimeoutBoundaryAt12()
+{
+   Print("-- F3: timeout_bars=12 (production default) closes at bar 12, not 11");
+
+   ExecParams p;
+   MkExec(p, 12, 1);                       // production default, max_open = 1
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   CDryRunGateway gw;
+   gw.Reset();
+   gw.SetLogCloses(false);
+
+   // Bar 0: open.
+   x.OnBar(MkRisk(true), gw, 1, QUIET, QUIET);
+   CHECK(x.Filled() == 1);
+   CHECK(gw.OpenCount() == 1);
+   CHECK(x.Closed() == 0);
+
+   // Bars 1..11: age 1..11, all strictly inside the window.
+   for(int b = 1; b <= 11; b++)
+   {
+      x.OnBar(MkRisk(false), gw, 1, QUIET, QUIET);
+      if(gw.OpenCount() != 1 || x.Closed() != 0)
+         PrintFormat("  FAIL detail: closed early at bar %d (open=%d closed=%I64d)",
+                     b, gw.OpenCount(), x.Closed());
+      CHECK(gw.OpenCount() == 1);
+      CHECK(x.Closed() == 0);
+      CHECK(x.ClosedByTimeout() == 0);
+   }
+
+   // Bar 12: age 12 == timeout -> the one and only close.
+   x.OnBar(MkRisk(false), gw, 1, QUIET, QUIET);
+   CHECK(x.Closed() == 1);
+   CHECK(x.ClosedByTimeout() == 1);
+   CHECK(gw.OpenCount() == 0);
+   CHECK(x.NoDanglingPositions(gw));
+
+   // Bars 13..20: nothing left, and no double count.
+   for(int b = 13; b <= 20; b++) x.OnBar(MkRisk(false), gw, 1, QUIET, QUIET);
+   CHECK(x.Closed() == 1);
+   CHECK(x.ClosedByTimeout() == 1);
+   CHECK(gw.OpenCount() == 0);
+
+   PrintFormat("   F3: closed_by_timeout=%I64d at bar 12, open=%d, closed_total=%I64d",
+               x.ClosedByTimeout(), gw.OpenCount(), x.Closed());
+}
+
 void OnStart()
 {
    g_tests_run = 0; g_tests_failed = 0;
@@ -217,5 +274,6 @@ void OnStart()
    TestMaxOpenNoLongerLatches();
    TestZeroTimeoutIsInert();
    TestCloseAccounting();
+   TestTimeoutBoundaryAt12();
    GBE_Summary();
 }
