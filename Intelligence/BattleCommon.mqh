@@ -27,6 +27,42 @@ int GBE_TfIndex(const ENUM_TIMEFRAMES tf)
    }
 }
 
+// CB-05: choose the row range to feed a timeframe's ATR from, given a frame of
+// bars in CMarketData order (index 0 = NEWEST closed bar) and the historical M5
+// bar T currently being replayed.
+//
+// Output contract: on a hit, rows [first .. first+n-1] are exactly the bars that
+// are (a) closed at T -- time + tf_sec <= T -- and (b) newer than `last`, and
+// they run OLDEST-FIRST contiguous from `first`.
+//
+// Why this is a separate pure function: the first version of this loop fed a
+// STILL-FORMING bar into the ATR and then moved the watermark onto it, i.e. it
+// leaked a bar from ahead of T into a volatility input (see
+// docs/STATUS_PER_TF_ATR_AND_EXEC.md). The frame is loaded at the LATEST time,
+// so during warm-up the newest rows are in T's future -- skipping them is not
+// optional. Keeping the selection pure means the real loop is unit-testable
+// without a terminal or a CMarketData.
+//
+// Returns false when nothing should be consumed this call.
+bool GBE_SelectClosedRows(const datetime &times[], const int n, const datetime tf_sec,
+                          const datetime T, const datetime last,
+                          int &first, int &count)
+{
+   first = -1;
+   count = 0;
+   if(n <= 0) return false;
+   for(int s = 0; s < n; s++)
+   {
+      // Still forming at T (or, during warm-up, not yet reached): skip, but do
+      // NOT let it into the applied range.
+      if(times[s] + tf_sec > T) continue;
+      if(times[s] <= last) break;              // reached the already-consumed run
+      if(first < 0) first = s;
+      count++;
+   }
+   return count > 0;
+}
+
 struct BattleLevel
 {
    ENUM_TIMEFRAMES tf;

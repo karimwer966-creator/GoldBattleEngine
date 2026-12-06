@@ -120,8 +120,20 @@ Recorded because two of them were reported before being disproved:
   **5 mismatches vs a ground-truth "closed at T and newer than the watermark"
   reference for the buggy version and 0 for the fixed one**, plus a
   no-double-counting check. The old version was wrong once per timeframe, at the
-  first T where a higher-timeframe bar was forming. This code still has **no
-  MQL5 test**: `CMarketData` cannot be constructed without a terminal.
+  first T where a higher-timeframe bar was forming.
+  The row selection now lives in `GBE_SelectClosedRows()` (BattleCommon.mqh), a
+  pure function that takes the row timestamps and returns `(first, count)`. The
+  EA calls it and `TestPhase3::TestClosedRowSelection` calls it too, so the
+  tested code is the shipped code rather than a look-alike. That test also walks
+  600 M5 closes across all five timeframes and compares against a ground-truth
+  reference loop.
+  **Executed:** the selector's algorithm and every assertion of that test were
+  ported to Python and run — all assertions pass, ground-truth walk
+  0 mismatches. My first hand-computed expectations in that test were wrong
+  (I wrote counts of 2 and 3 where the frame gives 4 and 5) and were corrected
+  against the executed port, not by re-reading the code.
+  `CMarketData` itself is still only exercised at init and on the live path, so
+  the wiring inside `UpdateTfAtr` remains without an MQL5 test.
 - **My first Python harness for the above was itself wrong** — it filtered the
   frame by `T` instead of by NOW, which made the buggy loop look correct. The
   confirmation only appeared after the harness was made faithful. Recorded

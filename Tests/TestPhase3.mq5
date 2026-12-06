@@ -643,6 +643,110 @@ void TestPerTimeframeStrength()
    CHECK_NEAR(o8[0].strength, 1.25, 1e-12);   // still exact mode, but table empty
 }
 
+// ---------------- CB-05: closed-row selection for the per-tf ATR ----------------
+// This exercises the SAME function the EA calls (GBE_SelectClosedRows), so a
+// regression here is a regression in production code, not in a replica.
+//
+// The frame is newest-first and is loaded at the LATEST time, so during warm-up
+// the newest rows are in the future of the M5 bar T being replayed. Feeding one
+// of those into an ATR is look-ahead. That is exactly what the first version of
+// this loop did (docs/STATUS_PER_TF_ATR_AND_EXEC.md).
+void TestClosedRowSelection()
+{
+   Print("-- CB-05: closed-row selection never crosses T");
+
+   const datetime H1 = 3600;
+   const datetime LAST = 0;
+
+   // Frame: index 0 = 10:00 (forming at T), then 09:00, 08:00, 07:00.
+   datetime times[5];
+   times[0] = D'2025.01.06 10:00';
+   times[1] = D'2025.01.06 09:00';
+   times[2] = D'2025.01.06 08:00';
+   times[3] = D'2025.01.06 07:00';
+   times[4] = D'2025.01.06 06:00';
+
+   int first = -1, count = 0;
+
+   // T = 10:30: the 10:00 bar is still forming. Everything from 09:00 down is
+   // closed, so the run starts at index 1 and covers the rest of the frame.
+   // The forming bar must NOT be in it.
+   CHECK(GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 10:30', LAST, first, count));
+   CHECK(first == 1);
+   CHECK(count == 4);                        // 09:00, 08:00, 07:00, 06:00
+   CHECK(first + count - 1 == 4);
+   CHECK(times[first] != D'2025.01.06 10:00');   // the forming bar is excluded
+
+   // T = 11:00: 10:00 has closed, so it joins the run -> all 5 rows from index 0.
+   CHECK(GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 11:00', LAST, first, count));
+   CHECK(first == 0);
+   CHECK(count == 5);
+
+   // Watermark at 09:00: only the 10:00 bar is new (index 0), everything older
+   // is already consumed.
+   CHECK(GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 11:00', times[1], first, count));
+   CHECK(first == 0);
+   CHECK(count == 1);
+
+   // Watermark already at the newest closed bar: nothing to do.
+   CHECK(!GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 11:00', times[0], first, count));
+   CHECK(count == 0);
+
+   // T = 10:00 exactly: the 10:00 row is still forming, every older row closed.
+   CHECK(GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 10:00', LAST, first, count));
+   CHECK(first == 1);
+   CHECK(count == 4);                        // never index 0 (the forming row)
+
+   // Nothing closed at all: T before the oldest row. Clean "nothing", no crash.
+   CHECK(!GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 05:00', LAST, first, count));
+   CHECK(count == 0);
+
+   // Unusable input: no rows at all must be a clean "nothing", not a crash.
+   CHECK(!GBE_SelectClosedRows(times, 0, H1, D'2025.01.06 12:00', LAST, first, count));
+   CHECK(count == 0);
+
+   // ---- ground truth over a long warm-up walk, all five timeframes ----
+   // Reference: every row that is closed at T and newer than the watermark,
+   // applied oldest-first. Compared against what the selector returns.
+   ENUM_TIMEFRAMES tfs[5];   // not const: MQL5 cannot assign into a const array
+   tfs[0] = PERIOD_D1; tfs[1] = PERIOD_H4; tfs[2] = PERIOD_H1;
+   tfs[3] = PERIOD_M15; tfs[4] = PERIOD_M5;
+   const datetime base = D'2025.01.01 00:00';
+   const int ROWS = 40;
+   int mismatches = 0;
+
+   for(int k = 0; k < 5; k++)
+   {
+      const datetime step = (datetime)PeriodSeconds(tfs[k]);
+      datetime frame[ROWS];
+      for(int i = 0; i < ROWS; i++) frame[i] = base + (datetime)((ROWS - 1 - i) * step);  // newest first
+      const datetime now = base + (datetime)((ROWS - 1) * step);
+
+      datetime watermark = 0;
+      for(int m = 0; m < 600; m++)
+      {
+         const datetime T = base + (datetime)(m * 300);      // walk M5 closes
+         int f2 = -1, c2 = 0;
+         const bool hit = GBE_SelectClosedRows(frame, ROWS, step, T, watermark, f2, c2);
+
+         // ground truth: oldest-first list of qualifying rows
+         int want = 0;
+         for(int i = ROWS - 1; i >= 0; i--)
+            if(frame[i] + step <= T && frame[i] > watermark) want++;
+
+         if(hit != (want > 0) || (hit && c2 != want)) mismatches++;
+         if(hit)
+         {
+            // contiguity + ordering: the run must be exactly the newest `c2`
+            if(f2 + c2 - 1 >= ROWS) mismatches++;
+            if(frame[f2 + c2 - 1] + step > T) mismatches++;   // no future row applied
+            watermark = frame[f2];                            // newest of the run
+         }
+      }
+   }
+   CHECK(mismatches == 0);
+}
+
 void OnStart()
 {
    g_tests_run = 0; g_tests_failed = 0;
@@ -660,5 +764,6 @@ void OnStart()
    TestTrackerEndInvariant();
    TestIntegration();
    TestPerTimeframeStrength();   // CB-05
+   TestClosedRowSelection();     // CB-05 look-ahead guard
    GBE_Summary();
 }
