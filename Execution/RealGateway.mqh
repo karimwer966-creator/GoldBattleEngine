@@ -30,7 +30,20 @@
 // Exact allow-list based on the owner's stated target server. Unknown IC Markets
 // demo servers remain blocked until separately verified and explicitly added.
 #define GBE_REQUIRED_DEMO_SERVER "ICMarketsSC-Demo"
-#define GBE_REAL_RECOVERY_SUPPORTED false
+// Phase 4b: flipped to true ONLY after the reconciliation existed, after R1..R9
+// were written, and as the LAST change of the phase. This gate was the last
+// barrier between the EA and real money, so the order matters more than the
+// value: the flag does not unlock capability, it acknowledges capability that is
+// already present and tested.
+//
+// What it now relies on (all in Execution/ExecRecovery.mqh + GoldBattleEngine.mqh
+// OnInit): a snapshot of broker positions, reconciliation against the persisted
+// set, orphan adoption ONLY when SL/TP exist, and an outright trading block
+// (GBE_EXEC_R_ORPHAN_BLOCKED) for any unprotected position on our magic.
+//
+// It still does NOT mean live recovery is proven: nothing here has been executed
+// against a broker. See docs/PHASE_LOG.md.
+#define GBE_REAL_RECOVERY_SUPPORTED true
 
 class CRealGateway : public CGBE_Gateway
 {

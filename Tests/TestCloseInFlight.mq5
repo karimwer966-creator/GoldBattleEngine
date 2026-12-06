@@ -44,14 +44,43 @@ RiskResult MkRisk(const bool approved, const double price = 2000.0)
    return r;
 }
 
-void MkExec(ExecParams &p, const int timeout = 2, const int max_open = 1)
+void MkExec(ExecParams &p, const int timeout = 2, const int max_open = 1,
+            const int confirm = 0)
 {
    p.Reset();
    p.enabled = true;
    p.gateway = GBE_GW_DRYRUN;
    p.max_open = max_open;
    p.timeout_bars = timeout;
+   p.close_confirm_bars = confirm;      // 0 = follow timeout_bars (x1 symmetry)
    p.dedup_bars = 0;
+}
+
+// A2: the resolution rule itself.
+void TestConfirmWindowResolution()
+{
+   Print("-- A2: close_confirm_bars 0 resolves to timeout_bars, >0 is verbatim");
+
+   {   // 0 -> x1 symmetry
+      ExecParams p;
+      MkExec(p, 5, 1, 0);
+      CHECK(p.CloseConfirmBars() == 5);     // == timeout_bars
+   }
+   {   // explicit wins
+      ExecParams p;
+      MkExec(p, 5, 1, 4);
+      CHECK(p.CloseConfirmBars() == 4);
+   }
+   {   // explicit larger than the timeout
+      ExecParams p;
+      MkExec(p, 2, 1, 9);
+      CHECK(p.CloseConfirmBars() == 9);
+   }
+   {   // production defaults: timeout 12, confirm unset -> 12
+      ExecParams p;
+      MkExec(p, 12, 1, 0);
+      CHECK(p.CloseConfirmBars() == 12);
+   }
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +327,40 @@ void TestExpiry()
 }
 
 // ---------------------------------------------------------------------------
+// T4b. An EXPLICIT confirm window of 4 is honoured (A2).
+// ---------------------------------------------------------------------------
+void TestExplicitConfirmWindow()
+{
+   Print("-- A2: an explicit close_confirm_bars=4 is honoured exactly");
+
+   ExecParams p;
+   MkExec(p, 1, 1, 4);                    // timeout 1, confirm window 4
+   CHECK(p.CloseConfirmBars() == 4);
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   CDelayedCloseGateway gw;
+   gw.Reset();
+
+   x.OnBar(MkRisk(true), gw, 1, 2000.0, 2000.0);
+   CHECK(x.Filled() == 1);
+
+   x.OnBar(MkRisk(false), gw, 1, 2000.0, 2000.0);   // bar 1: close requested
+   CHECK(x.CloseInflight() == 1);
+
+   // Deadline is bar 1 + 4 = bar 5. Bars 2..4 keep it in flight.
+   for(int b = 2; b <= 4; b++)
+   {
+      x.OnBar(MkRisk(false), gw, 1, 2000.0, 2000.0);
+      CHECK(x.CloseInflight() == 1);
+   }
+   // Bar 5: the window closes.
+   x.OnBar(MkRisk(false), gw, 1, 2000.0, 2000.0);
+   CHECK(x.CloseInflight() == 0);
+   CHECK(x.CloseUnconfirmed() >= 1);
+}
+
+// ---------------------------------------------------------------------------
 // T5. The dryrun gateway never leaves anything in flight: a synchronous close
 //     clears its own mark, so the guard is a no-op on the research path.
 // ---------------------------------------------------------------------------
@@ -336,6 +399,8 @@ void OnStart()
    TestSucceedsAfterConfirmation();
    TestIdempotentMark();
    TestExpiry();
+   TestExplicitConfirmWindow();
+   TestConfirmWindowResolution();
    TestDryrunNeverInflight();
    GBE_Summary();
 }

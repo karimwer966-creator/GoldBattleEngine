@@ -58,6 +58,10 @@ private:
    ulong       m_inflight_ticket[GBE_EXEC_REGISTRY_CAP];
    long        m_inflight_until[GBE_EXEC_REGISTRY_CAP];
    long        m_close_unconfirmed;   // in-flight closes that expired unconfirmed
+   // 4b-3: a broker position on our magic/symbol without SL/TP cannot be adopted
+   // and cannot be told apart from a foreign one. While it exists, no new intent
+   // is allowed. Automation must not race a human who is managing it by hand.
+   bool        m_orphan_blocking;
    long        m_bar_base;      // offset so a resumed session keeps counting
    long        m_intents;       // intents handed to a gateway
    long        m_filled;
@@ -420,12 +424,12 @@ public:
       {
          if(m_inflight_ticket[i] != 0) continue;
          m_inflight_ticket[i] = ticket;
-         // Deadline: a few timeout windows, so a lost confirmation eventually
-         // stops consuming capacity. Generous on purpose -- expiring early is
-         // the dangerous direction, since it would let a second intent in while
-         // the first position is still genuinely open.
-         const long span = (m_p.timeout_bars > 0) ? (long)m_p.timeout_bars : 1;
-         m_inflight_until[i] = bar + span * 3;
+         // A2: the deadline is an OWNER INPUT, not an invented multiplier.
+         // close_confirm_bars == 0 means "same as the trade timeout" (x1
+         // symmetry); a positive value is used verbatim. An earlier version
+         // hard-coded x3, which was a guess dressed as a constant.
+         const long span = (long)m_p.CloseConfirmBars();
+         m_inflight_until[i] = bar + ((span > 0) ? span : 1);
          return;
       }
       // Ledger full: fail closed. Do NOT silently skip the mark, or capacity
@@ -618,6 +622,10 @@ public:
       in.identity = MakeIdentity(in);
 
       if(m_p.kill_switch)                               { EndBar(GBE_EXEC_R_KILL_SWITCH); return; }
+      // 4b-3: checked immediately after the kill switch, before any other gate,
+      // so an unprotected orphan can never coexist with a new intent (Q16: rule
+      // is (c) -- refuse to trade until the orphan is gone, not retry adoption).
+      if(m_orphan_blocking)                             { EndBar(GBE_EXEC_R_ORPHAN_BLOCKED); return; }
       if(!m_p.enabled)                                  { EndBar(GBE_EXEC_R_DISABLED); return; }
       if(!risk.approved)                                { EndBar(GBE_EXEC_R_NO_APPROVAL); return; }
       if(m_p.max_open <= 0 || m_p.timeout_bars <= 0 || m_p.gateway == GBE_GW_NONE)
@@ -881,6 +889,8 @@ public:
    long  CloseFailed()     const { return m_close_failed; }
    int   CloseInflight()   const { return InflightCount(); }
    long  CloseUnconfirmed() const { return m_close_unconfirmed; }
+   bool  OrphanBlocking()   const { return m_orphan_blocking; }
+   void  SetOrphanBlocking(const bool on) { m_orphan_blocking = on; }
    // G1 as a predicate rather than a printed opinion: the gateway must hold no
    // position at the end of a run.
    bool  NoDanglingPositions(CGBE_Gateway &gw) const { return gw.OpenCount() == 0; }

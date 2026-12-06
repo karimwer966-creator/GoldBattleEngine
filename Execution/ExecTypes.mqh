@@ -17,7 +17,12 @@
 #define GBE_EXEC_MAX_EVIDENCE  8
 #define GBE_EXEC_JOURNAL_CAP   64     // fixed journal capacity (diagnostic ring)
 #define GBE_EXEC_LEDGER_CAP    128    // fixed idempotency ledger (protection, not diagnostic)
-#define GBE_EXEC_MAX_REASONS   23     // must stay above the highest GBE_EXEC_R_* value
+#define GBE_EXEC_MAX_REASONS   24     // must stay above the highest GBE_EXEC_R_* value
+
+// The identity a SIMULATED position carries. Deliberately distinct from any real
+// magic: reconciliation must never confuse a mock position with a broker one, and
+// InpExecMagic defaults to 0 ("not configured") for the real gateway.
+#define GBE_EXEC_MAGIC_SIM     0x47424553494DUL   // "GBESIM"
 #define GBE_EXEC_DEAL_CAP      16     // deal tickets remembered per intent (owned by the registry)
 
 // Append-only: printed in the log and asserted in tests.
@@ -67,7 +72,11 @@ enum ENUM_GBE_EXEC_REASON
    GBE_EXEC_R_PREFLIGHT_FAILED        = 19,   // platform refused the order before sending (price/stops/volume/margin)
    GBE_EXEC_R_REGISTRY_FULL           = 20,   // no authority order slot left: refused BEFORE the gateway was called
    GBE_EXEC_R_RECOVERY_NOT_SUPPORTED  = 21,   // broker state cannot be authoritatively restored after restart
-   GBE_EXEC_R_NEVER_SENT              = 22    // aged out while no order ticket ever existed: nothing to cancel, nothing at the broker
+   GBE_EXEC_R_NEVER_SENT              = 22,   // aged out while no order ticket ever existed: nothing to cancel, nothing at the broker
+   // 4b-3: a broker position on our magic/symbol has no SL/TP, so it cannot be
+   // distinguished from a foreign one and cannot be adopted. Every new intent is
+   // refused while it exists. Automation must not race a human.
+   GBE_EXEC_R_ORPHAN_BLOCKED          = 23
 };
 
 // Where one deal notification went. The EA counts a notification as "applied"
@@ -187,6 +196,10 @@ struct ExecParams
    int    gateway;         // ENUM_GBE_GATEWAY_KIND, must match the object handed in
    int    max_open;        // required
    int    timeout_bars;    // required
+   // A2: how long a REQUESTED close may stay unconfirmed before its capacity is
+   // released anyway. 0 = use timeout_bars (symmetry, x1). Never invented:
+   // a hard-coded multiplier is a guess dressed as a constant.
+   int    close_confirm_bars;
    int    dedup_bars;      // 0 = no duplicate filter
    bool   kill_switch;     // true = refuse everything, first gate
    bool   allow_real_send; // owner switch for the real gateway
@@ -199,6 +212,7 @@ struct ExecParams
       gateway = GBE_GW_NONE;
       max_open = 0;
       timeout_bars = 0;
+      close_confirm_bars = 0;
       dedup_bars = 0;
       kill_switch = false;
       allow_real_send = false;
@@ -206,11 +220,23 @@ struct ExecParams
       demo_only = true;
    }
 
+   // The effective deadline, resolved once so every reader agrees on it.
+   // Symmetry (x1) is the choice: a close that is not confirmed within one full
+   // trade-timeout window is treated the same as a trade that ran its course,
+   // so the two waits share a single meaning and a single number. x2 and x3
+   // were candidates but have no measurement behind them; a multiplier larger
+   // than x1 only delays the moment an orphan is noticed.
+   int CloseConfirmBars() const
+   {
+      return (close_confirm_bars > 0) ? close_confirm_bars : timeout_bars;
+   }
+
    bool Valid() const
    {
       if(gateway < GBE_GW_NONE || gateway > GBE_GW_REAL) return false;
       if(!(max_open >= 0))    return false;
       if(!(timeout_bars >= 0)) return false;
+      if(!(close_confirm_bars >= 0)) return false;
       if(!(dedup_bars >= 0))  return false;
       return true;
    }
