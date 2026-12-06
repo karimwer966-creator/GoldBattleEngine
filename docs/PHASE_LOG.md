@@ -123,3 +123,168 @@ written tests; no test in this repository has been run against a terminal.
 `CRealGateway::Preflight` rejects `magic == 0` only. A non-`0`, non-`20261201`
 magic passes every gate, and reconciliation would then adopt positions carrying
 that magic as our own. See `docs/PRESET_NOTES.md`.
+
+---
+
+## Phase 6 — Strategy Tester execution: NOT EXECUTED
+
+**Date:** 2026-12-06. **Status: READY-FOR-COMPILE.** Recovery flag reverted to `false`.
+
+### Toolchain check (the check this phase was gated on)
+
+```
+$ for b in metaeditor64 metaeditor64.exe metaeditor metaeditor.exe wine wine64 mql5 mt5 terminal64
+      do command -v "$b"; done
+metaeditor64       -> NOT FOUND      metaeditor         -> NOT FOUND      mql5        -> NOT FOUND
+metaeditor64.exe   -> NOT FOUND      metaeditor.exe     -> NOT FOUND      mt5         -> NOT FOUND
+wine               -> NOT FOUND      wine64             -> NOT FOUND      terminal64  -> NOT FOUND
+
+$ find / -xdev \( -iname 'metaeditor*' -o -iname 'terminal64*' -o -iname 'wine*' -o -iname 'mql5*' \)
+<no output>
+
+$ ls ~/.wine /opt/wine* /usr/lib/wine
+no wine prefix
+$ dpkg -l | grep -icE 'wine|mono'   -> 0
+```
+
+I also ruled out *acquiring* a toolchain, because "I cannot find it" is a weaker
+claim than "it cannot be installed here":
+
+```
+$ apt-get download wine64        -> E: Unable to locate package wine64
+$ apt-get update                 -> E: List directory /var/lib/apt/lists/partial is missing.
+                                    - Acquire (13: Permission denied)     [no root]
+$ curl https://www.mql5.com      -> SSL_ERROR_SYSCALL                      [blocked]
+$ curl https://download.mql5.com -> SSL_ERROR_SYSCALL                      [blocked]
+$ curl https://github.com        -> http=200                               [control: allowlisted hosts only]
+```
+
+Egress exists only to `github.com`, `codeload`, `api.github.com` and
+`registry.npmjs.org`/`pypi`. MetaEditor is distributed by mql5.com, which is
+unreachable, and there is no root to install a wine prefix even if it were
+downloadable. **The toolchain cannot be obtained in this environment.** That is
+the basis for DG, not merely the absence of a binary.
+
+### The compile command (Q21)
+
+`metaeditor64` has **no** command here; the exact check and output are above.
+For the record, the command Phase 6 *would* run, per MQL5's documented CLI:
+
+```
+metaeditor64.exe /compile:"%T%" /log:"%T%.log" /inc:"<repo>" GoldBattleEngine.mq5
+```
+
+I have deliberately not presented this as verified. **`/inc:` is not a flag I
+have been able to confirm against documentation in this environment** (see
+`Errors` below), so even the command line is unproven. What is certain is that
+it has never been run.
+
+### What this means for every gate
+
+All gates remain **CONDITIONAL PASS, reason "toolchain absent"**. No gate was
+upgraded. Specifically, nothing in Phases 1–5 has been compiled: the claim
+"0 errors" has never been true, only "0 errors found by static checks that
+cannot see type errors, API misuse, or an unbalanced `#include`".
+
+### Decision Gate executed
+
+- **DG-1** — `GBE_REAL_RECOVERY_SUPPORTED` reverted to `false`
+  (`Execution/RealGateway.mqh:52`). The recovery code still exists; nothing can
+  now reach it. `CRealGateway::Preflight` will return
+  `RECOVERY_NOT_SUPPORTED` for every real send, permanently, until a session with
+  a compiler flips it back with execution evidence.
+- **DG-2** — preset header rewritten with the hard warning (see
+  `Presets/production_personal.set`).
+- **DG-3** — build status is **READY-FOR-COMPILE**. Not PRODUCTION-READY.
+
+### Where I did not write what DG told me to write
+
+DG-2 specified this expected behaviour: *"EXPECTED BEHAVIOUR: INIT_FAILED on
+real account."* **That is not what the code does**, and writing it would have put
+a false statement in a file whose entire purpose is to stop someone trusting it.
+Checked against `OnInit`:
+
+1. `GoldBattleEngine.mq5:1297` — `if(!InpExecDemoOnly) return INIT_PARAMETERS_INCORRECT;`
+   runs **before every other execution gate**. The preset sets
+   `InpExecDemoOnly=false`, so initialisation stops here. The result is
+   **`INIT_PARAMETERS_INCORRECT`, not `INIT_FAILED`**.
+2. The cause is the **demo-only input**, not the recovery flag. Reverting
+   `GBE_REAL_RECOVERY_SUPPORTED` to `false` changes nothing about init, because
+   init never gets that far. My own Phase 5 report said the preset's
+   `InpExecDemoOnly=false` "is the single most consequential line" — it is
+   consequential in the opposite direction from the one implied, because the EA
+   refuses it outright.
+3. If a later change relaxed that guard, the next stop is
+   `GoldBattleEngine.mq5:1326`, which requires `ACCOUNT_SERVER ==
+   "ICMarketsSC-Demo"`. So a real account is still refused — by identity, not by
+   the flag.
+
+The header states the verified outcome. The consequence is recorded here rather
+than smoothed over: **`Presets/production_personal.set` cannot start the EA on
+any account, real or demo.** It is a description of intent, which is what the
+status READY-FOR-COMPILE already implies.
+
+### Condition tracking
+
+- **C1 (MaxSpread / MaxDailyLoss tested only OFF) — OPEN.** Requires CG-4a/4b.
+  Cannot close without a tester. Both guards remain evidenced only by "does not
+  fire when disabled".
+- **C2 (recovery unverified) — OPEN, and now DISABLED.** Requires CG-5. Reverted
+  to `false` per DG-1.
+- **C3 (`iBarShift` cold start) — OPEN.** Requires CG-5's history-purge step.
+  Note the code makes this safe by construction (`RECOVERY_FALLBACK`, age 0, a
+  fresh lease), but "safe by reading" is not "observed".
+
+### Four defects found by reading, that no static check reported
+
+Writing Phase 6 code was forbidden without a toolchain, and that is the right
+rule. But the *reasoning* Phase 6 forces — "what would happen if this ran?" —
+surfaced four problems that the Phase 1–5 static gate reported as clean, two of
+them introduced by my own Phase 5 work:
+
+1. **`Tests/TestRecon.mq5` asserted a verdict its own setup can no longer
+   produce.** `TestRealGatewayGuards` configured magic `12345` and expected
+   `RECOVERY_NOT_SUPPORTED`. After the Q19 fix, magic `12345` stops at
+   `BAD_INTENT` one gate earlier. The test would have **failed the moment anyone
+   compiled it** — that is, the Q19 fix silently invalidated an existing
+   assertion. Fixed: the case now asserts `BAD_INTENT` *and* a second case with
+   `GBE_REQUIRED_MAGIC` asserts the recovery verdict, plus a new `Send()` case
+   proving a wrong magic cannot reach the terminal.
+2. **`TestRecon` line 1203 pins `GBE_EXEC_R_RECOVERY_NOT_SUPPORTED == 21`.** Still
+   true, and now load-bearing: this enum value must not move while the gate
+   returns it.
+3. **No test calls `OnInit`.** Every init-time gate — the demo-only refusal, the
+   server-identity check, the `INIT_PARAMETERS_INCORRECT` at 1297 — has **zero**
+   test coverage of any kind. The preset's entire safety story rests on a
+   function no test has ever entered.
+4. **The recovery flag is inert on the init path** and only meaningful inside
+   `Preflight`. Reverting it per DG-1 closes C2 by disabling capability; it does
+   not make initialisation safer, because initialisation was already refusing.
+
+Defects 1 and 2 are fixed. Defects 3 and 4 are recorded as open findings — they
+are exactly the kind of "green because never entered" gap this phase exists to
+expose, and fixing them needs a compiler, not more prose.
+
+### Errors made and corrected in this phase
+
+- I nearly wrote DG-2's `INIT_FAILED` into the preset header verbatim. The only
+  reason I did not is that I opened `OnInit` to check. Copying a spec's expected
+  behaviour into a safety file without reading the code that produces it is the
+  same failure mode as an unrun test claiming PASS.
+- I also nearly reported "no toolchain" on the strength of `command -v` alone.
+  `command -v` proves a binary is not on `PATH`; it does not prove the toolchain
+  is unobtainable. The apt/curl/`find` checks above are what make the claim
+  defensible.
+
+### What the next session must do, in order
+
+1. Obtain a toolchain (MetaEditor on Windows, or wine + MT5 on Linux with mql5.com
+   reachable). Nothing else can start.
+2. Fix whatever `metaeditor64 /compile:` reports. **Expect errors**, especially
+   in `Tests/TestRecoveryRealPositionTimeout.mq5` and `Tests/TestG6Guard.mq5`,
+   which have never been compiled and whose API assumptions were written from
+   reading headers.
+3. Run all 15+ test binaries. Any test not found is FAIL.
+4. Only then the tester pass, CG-4a/4b/4c, and CG-5.
+5. Flip `GBE_REAL_RECOVERY_SUPPORTED` to `true` **last**, with CG-5 evidence in
+   hand. Not before.

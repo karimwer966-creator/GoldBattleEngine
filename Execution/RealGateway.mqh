@@ -43,7 +43,13 @@
 //
 // It still does NOT mean live recovery is proven: nothing here has been executed
 // against a broker. See docs/PHASE_LOG.md.
-#define GBE_REAL_RECOVERY_SUPPORTED true
+//
+// REVERTED TO false — Phase 6 (see docs/PHASE_LOG.md). Phase 5's B3 warning made
+// this revert conditional on Phase 6 being unable to execute, and Phase 6 could
+// not: no MQL5 toolchain, and no network route to obtain one. The recovery path
+// above is therefore capability that exists in source and has never run. Flipping
+// this back to true requires the Phase 6 execution gate, not another review.
+#define GBE_REAL_RECOVERY_SUPPORTED false
 
 // The one magic every production trade and every recovery decision assumes.
 // Kept as a named constant so the preset, Preflight and reconciliation cannot

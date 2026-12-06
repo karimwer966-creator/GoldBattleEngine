@@ -1,16 +1,28 @@
 ; =====================================================================
-; PRODUCTION PRESET — personal use only
+; ##########  HARD WARNING — READ BEFORE LOADING  ##########
 ;
-; Requires:
-;   - Phase 6 tester evidence with zero G1-G7 failures
-;   - Two weeks of demo with no ORPHAN_BLOCKED, no GHOST, no
-;     unconfirmed closes
-;   - InpExecKillSwitch ready for immediate activation
-;   - Manual weekly reconciliation of [DEAL] vs broker statement
+; THIS PRESET HAS NEVER BEEN COMPILED OR EXECUTED.
+; LOADING IT ON A REAL ACCOUNT IS UNTESTED.
+; GBE_REAL_RECOVERY_SUPPORTED is FALSE.
+; This preset is a description of intent, not a production configuration.
 ;
-; WARNING: GBE_REAL_RECOVERY_SUPPORTED=true is unverified as of
-; Phase 4b. See docs/PHASE_LOG.md. Do not deploy to real money
-; until Phase 6.
+; REQUIRED OUTCOME ON A REAL ACCOUNT: REFUSAL AT INIT. I verified the code
+; path rather than copying the expected verdict, and the actual refusal does
+; NOT come from the recovery flag:
+;
+;   GoldBattleEngine.mq5 OnInit, line 1297, BEFORE every other exec gate:
+;     if(!InpExecDemoOnly) return INIT_PARAMETERS_INCORRECT;
+;   This file sets InpExecDemoOnly=false (line 47), so init stops there.
+;
+;   If that check were ever relaxed, the next stop is the demo-identity gate
+;   at line 1326, which requires ACCOUNT_SERVER == "ICMarketsSC-Demo".
+;
+; So the expected behaviour is INIT_STOPPED (INIT_PARAMETERS_INCORRECT),
+; not INIT_FAILED, and the cause is the demo-only input, not the flag.
+;
+; STATUS OF THIS BUILD: READY-FOR-COMPILE.
+; It has never been through a compiler. Treat every line as unproven.
+; =====================================================================
 ; =====================================================================
 ;
 ; WHAT THIS PROFILE IS. It is the ONLY profile in this repository that can
@@ -29,6 +41,11 @@
 ; is also the single most consequential line in this file: with it false the
 ; account-type guard no longer forbids a real account. Everything above it must
 ; therefore be correct BEFORE this profile is loaded.
+;
+; BUT THIS FILE AS SHIPPED CANNOT RUN AT ALL. See the hard warning at the top
+; of the file. GoldBattleEngine.mq5 rejects InpExecDemoOnly=false in OnInit
+; (INIT_PARAMETERS_INCORRECT) before any other execution gate is reached, so
+; this preset loads and never initialises. It is a DESCRIPTION OF INTENT.
 ;
 ; NOTE ON THE MAGIC. 20261201 is not a preference, it is an identity. Recovery
 ; adopts any broker position carrying this magic on this symbol as its own. A
