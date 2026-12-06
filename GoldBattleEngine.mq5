@@ -1647,7 +1647,16 @@ int OnInit()
                      bp.volume    = PositionGetDouble(POSITION_VOLUME);
                      bp.magic     = (ulong)PositionGetInteger(POSITION_MAGIC);
                      bp.symbol    = PositionGetString(POSITION_SYMBOL);
-                     bp.open_bar  = -1;          // the broker cannot date a bar
+                     // B1: the broker reports POSITION_TIME, not a bar index. The
+                     // timeout is measured in bars, so without this every
+                     // recovered position was un-ageable and could never expire.
+                     const datetime pos_time = (datetime)PositionGetInteger(POSITION_TIME);
+                     const datetime now_ts   = TimeCurrent();
+                     int shift = -1;
+                     if(pos_time > 0 && pos_time <= now_ts)
+                        shift = iBarShift(_Symbol, PERIOD_M5, pos_time, false);
+                     bp.open_bar      = GBE_ComputeOpenBar(pos_time, now_ts, shift, g_bars_done);
+                     bp.anchor_source = (int)GBE_AnchorSourceOf(pos_time, now_ts, shift);
                      const int bn = ArraySize(bsnap);
                      ArrayResize(bsnap, bn + 1);
                      bsnap[bn] = bp;
@@ -1676,15 +1685,18 @@ int OnInit()
                   }
                }
 
-               // Sets F and the previous session's in-flight tickets.
+               // Set F: the tickets the state file believes are open.
+               // B2 (Option A): there is no in-flight set. It is not persisted, so
+               // it would always be empty here, and the two "stale in flight"
+               // verdicts could never fire. A position that survives a restart is
+               // already covered by KEEP/ADOPT (broker has it) or GHOST (it does not).
                ulong fset[];
                ArrayResize(fset, ArraySize(restored));
                for(int i = 0; i < ArraySize(restored); i++) fset[i] = restored[i].ticket;
-               ulong iset[0];                  // in-flight is not persisted in v2
 
                const ReconResult rec = GBE_Reconcile(
                   g_exec_real ? (ulong)InpExecMagic : GBE_EXEC_MAGIC_SIM,
-                  _Symbol, bsnap, fset, ArraySize(fset), iset, 0, lb);
+                  _Symbol, bsnap, fset, ArraySize(fset), lb);
 
                for(int i = 0; i < ArraySize(rec.items); i++)
                {
@@ -1703,29 +1715,29 @@ int OnInit()
                                     rec.items[i].ticket);
                         break;
                      case GBE_RECON_ADOPT:
-                        PrintFormat("[DEAL] orphan_adopt | ticket=%I64u | direction=%s sl=%.5f tp=%.5f | adopted with protection taken FROM THE BROKER",
-                                    rec.items[i].ticket, DecName((ENUM_GBE_DECISION)rec.items[i].direction),
+                        // B1: the anchor and its provenance are logged, so a
+                        // reader can tell a measured bar from a fallback and see
+                        // how many bars of age the position already carries.
+                        PrintFormat("[DEAL] orphan_adopt | ticket=%I64u | open_bar=%I64d | source=%s | age_bars=%I64d | direction=%s sl=%.5f tp=%.5f | adopted with protection taken FROM THE BROKER",
+                                    rec.items[i].ticket, rec.items[i].open_bar,
+                                    GBE_AnchorSourceName((ENUM_GBE_ANCHOR_SOURCE)rec.items[i].anchor_source),
+                                    g_bars_done - rec.items[i].open_bar,
+                                    DecName((ENUM_GBE_DECISION)rec.items[i].direction),
                                     rec.items[i].sl, rec.items[i].tp);
+                        // The anchor from the reconciliation, not from the file:
+                        // the broker-derived bar is the one the timeout must use.
                         if(!g_exec_real)
                            g_gw_mock.RestoreOpen(rec.items[i].ticket, rec.items[i].direction,
                                                  rec.items[i].sl, rec.items[i].tp, 0.0,
-                                                 (restored[i].open_bar >= 0) ? restored[i].open_bar : 0);
-                        break;
-                     case GBE_RECON_STALE_KEPT:
-                        PrintFormat("[DEAL] stale_inflight_kept | ticket=%I64u | a close was requested last session but the position still exists",
-                                    rec.items[i].ticket);
-                        break;
-                     case GBE_RECON_STALE_CLOSED:
-                        PrintFormat("[DEAL] stale_inflight_closed | ticket=%I64u | a close was requested last session and the position is gone",
-                                    rec.items[i].ticket);
+                                                 rec.items[i].open_bar);
                         break;
                   }
                }
 
                g_exec.SetOrphanBlocking(rec.orphan_blocking);
-               PrintFormat("[EXEC] restart reconcile | kept=%d adopted=%d orphan_no_protection=%d ghost_dropped=%d foreign=%d stale_kept=%d stale_closed=%d | open=%d | orphan_blocking=%s | floor_bar=%I64d",
+               PrintFormat("[EXEC] restart reconcile | kept=%d adopted=%d orphan_no_protection=%d ghost_dropped=%d foreign=%d | open=%d | orphan_blocking=%s | floor_bar=%I64d",
                            rec.kept, rec.adopted, rec.orphans, rec.ghosts, rec.foreign,
-                           rec.stale_kept, rec.stale_closed, GBE_ReconOpenCount(rec),
+                           GBE_ReconOpenCount(rec),
                            rec.orphan_blocking ? "ON (new intents refused)" : "off",
                            rec.floor_bar);
             }

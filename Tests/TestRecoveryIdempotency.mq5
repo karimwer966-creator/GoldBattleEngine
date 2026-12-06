@@ -29,7 +29,7 @@ void MkBroker(BrokerPosition &b, const ulong tk, const int dir,
 }
 
 // A deliberately messy tree: every verdict class appears at least once.
-void BuildTree(BrokerPosition &broker[], ulong &persisted[], ulong &inflight[])
+void BuildTree(BrokerPosition &broker[], ulong &persisted[])
 {
    ArrayResize(broker, 5);
    MkBroker(broker[0], 100, (int)GBE_BUY,  1990.0, 2020.0, 0.10, MAGIC, SYMBOL, 10);  // KEEP
@@ -43,9 +43,6 @@ void BuildTree(BrokerPosition &broker[], ulong &persisted[], ulong &inflight[])
    persisted[1] = 101;
    persisted[2] = 900;                    // GHOST
 
-   ArrayResize(inflight, 2);
-   inflight[0] = 101;                     // still open -> STALE_KEPT
-   inflight[1] = 901;                     // gone, not persisted -> STALE_CLOSED
 }
 
 bool SameResult(const ReconResult &a, const ReconResult &b)
@@ -55,8 +52,6 @@ bool SameResult(const ReconResult &a, const ReconResult &b)
    if(a.orphans != b.orphans) return false;
    if(a.ghosts != b.ghosts) return false;
    if(a.foreign != b.foreign) return false;
-   if(a.stale_kept != b.stale_kept) return false;
-   if(a.stale_closed != b.stale_closed) return false;
    if(a.orphan_blocking != b.orphan_blocking) return false;
    if(a.floor_bar != b.floor_bar) return false;
    if(GBE_ReconOpenCount(a) != GBE_ReconOpenCount(b)) return false;
@@ -79,12 +74,12 @@ void TestThreeRunsIdentical()
 {
    Print("-- Idempotency: three runs on the same tree are identical");
 
-   BrokerPosition broker[]; ulong persisted[]; ulong inflight[];
-   BuildTree(broker, persisted, inflight);
+   BrokerPosition broker[]; ulong persisted[];
+   BuildTree(broker, persisted);
 
-   const ReconResult r1 = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 3, inflight, 2, 5);
-   const ReconResult r2 = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 3, inflight, 2, 5);
-   const ReconResult r3 = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 3, inflight, 2, 5);
+   const ReconResult r1 = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 3, 5);
+   const ReconResult r2 = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 3, 5);
+   const ReconResult r3 = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 3, 5);
 
    CHECK(SameResult(r1, r2));
    CHECK(SameResult(r2, r3));
@@ -96,8 +91,6 @@ void TestThreeRunsIdentical()
    CHECK(r1.orphans == 1);        // 103
    CHECK(r1.ghosts == 1);         // 900
    CHECK(r1.foreign == 1);        // 104
-   CHECK(r1.stale_kept == 1);     // 101
-   CHECK(r1.stale_closed == 1);   // 901
    CHECK(r1.orphan_blocking);
    CHECK(GBE_ReconOpenCount(r1) == 3);   // kept 2 + adopted 1
    CHECK(r1.floor_bar == 50);            // newest broker open_bar
@@ -113,10 +106,10 @@ void TestConvergesAfterFirstRun()
 {
    Print("-- Idempotency: feeding the result back converges");
 
-   BrokerPosition broker[]; ulong persisted[]; ulong inflight[];
-   BuildTree(broker, persisted, inflight);
+   BrokerPosition broker[]; ulong persisted[];
+   BuildTree(broker, persisted);
 
-   const ReconResult r1 = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 3, inflight, 2, 5);
+   const ReconResult r1 = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 3, 5);
    CHECK(GBE_ReconOpenCount(r1) == 3);
 
    // What the next session's state file would contain: the tickets we decided to
@@ -126,8 +119,7 @@ void TestConvergesAfterFirstRun()
    next_persisted[1] = 101;
    next_persisted[2] = 102;
 
-   ulong no_inflight[0];
-   const ReconResult r2 = GBE_Reconcile(MAGIC, SYMBOL, broker, next_persisted, 3, no_inflight, 0, r1.floor_bar);
+   const ReconResult r2 = GBE_Reconcile(MAGIC, SYMBOL, broker, next_persisted, 3, r1.floor_bar);
 
    // 100, 101 and 102 are now in BOTH sets, so all three are KEEP and 102 is no
    // longer an adoption. Asserting the exact buckets, not just the total: a
@@ -137,8 +129,6 @@ void TestConvergesAfterFirstRun()
    CHECK(GBE_ReconOpenCount(r2) == 3);     // and the COUNT is stable
    CHECK(GBE_ReconOpenCount(r2) == 3);     // and the COUNT is stable
    CHECK(r2.ghosts == 0);                  // 900 is gone for good
-   CHECK(r2.stale_kept == 0);
-   CHECK(r2.stale_closed == 0);
    CHECK(r2.orphans == 1);                 // 103 is STILL unprotected on the broker
    CHECK(r2.orphan_blocking);              // so trading stays blocked until a human acts
 }
@@ -161,10 +151,9 @@ void TestOrderIndependent()
    reverse[2] = forward[0];
 
    ulong persisted[1] = { 1 };
-   ulong inflight[0];
 
-   const ReconResult a = GBE_Reconcile(MAGIC, SYMBOL, forward, persisted, 1, inflight, 0, 0);
-   const ReconResult b = GBE_Reconcile(MAGIC, SYMBOL, reverse, persisted, 1, inflight, 0, 0);
+   const ReconResult a = GBE_Reconcile(MAGIC, SYMBOL, forward, persisted, 1, 0);
+   const ReconResult b = GBE_Reconcile(MAGIC, SYMBOL, reverse, persisted, 1, 0);
 
    CHECK(a.kept == b.kept);
    CHECK(a.adopted == b.adopted);

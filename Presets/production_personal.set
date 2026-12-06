@@ -1,0 +1,92 @@
+; =====================================================================
+; PRODUCTION PRESET — personal use only
+;
+; Requires:
+;   - Phase 6 tester evidence with zero G1-G7 failures
+;   - Two weeks of demo with no ORPHAN_BLOCKED, no GHOST, no
+;     unconfirmed closes
+;   - InpExecKillSwitch ready for immediate activation
+;   - Manual weekly reconciliation of [DEAL] vs broker statement
+;
+; WARNING: GBE_REAL_RECOVERY_SUPPORTED=true is unverified as of
+; Phase 4b. See docs/PHASE_LOG.md. Do not deploy to real money
+; until Phase 6.
+; =====================================================================
+;
+; WHAT THIS PROFILE IS. It is the ONLY profile in this repository that can
+; place a real order. Every other preset leaves at least one of the three
+; real-send gates closed. CRealGateway::Preflight checks them in this order,
+; and the first one closed blocks everything:
+;
+;   InpExecReleaseLock=true      release lock OPEN   (else REAL_SEND_LOCKED)
+;   InpExecAllowRealSend=true    owner switch ON     (else REAL_SEND_LOCKED)
+;   InpExecDemoOnly=false        demo-only OFF       (else NOT_DEMO)
+;   symbol == XAUUSD             exact allow-list    (else SYMBOL_TRADE_DISABLED)
+;   InpExecMagic==20261201       EXACT magic         (else BAD_INTENT)
+;   GBE_REAL_RECOVERY_SUPPORTED  compiled constant   (else RECOVERY_NOT_SUPPORTED)
+;
+; NOTE ON InpExecDemoOnly. Setting it false is required for production, and it
+; is also the single most consequential line in this file: with it false the
+; account-type guard no longer forbids a real account. Everything above it must
+; therefore be correct BEFORE this profile is loaded.
+;
+; NOTE ON THE MAGIC. 20261201 is not a preference, it is an identity. Recovery
+; adopts any broker position carrying this magic on this symbol as its own. A
+; different magic means this instance adopts another instance's trades; the
+; same magic means another instance adopts ours. Preflight refuses any value
+; other than 20261201.
+;
+; VALUE SYNTAX. Enum inputs in the .set are written as their NUMERIC value
+; (MT5 stores enums as integers). The mapping for each enum is given in a
+; comment beside the line so this file can be read without the source.
+
+InpExecMode=2
+; 0=DISABLED 1=SIGNALS_ONLY 2=AUTO
+InpExecEnabled=true
+
+InpExecDemoOnly=false
+InpExecAllowRealSend=true
+InpExecReleaseLock=true
+InpExecKillSwitch=false
+; operator may enable at any time; refused first, before every other gate
+InpExecPersistState=true
+InpExecMaxOpen=1
+InpExecTimeoutBars=12
+InpExecCloseConfirmBars=0
+; 0 = resolve to InpExecTimeoutBars (x1 symmetry), see docs/PHASE_LOG.md
+InpExecMagic=20261201
+
+InpRiskEnabled=true
+InpRiskVolumeLots=0.01
+InpRiskSlPoints=500
+InpRiskTpPoints=1000
+InpRiskMaxRiskMoney=5.0
+InpRiskMaxOpenRisk=0.0
+; 0 = the cumulative open-risk ceiling is OFF (only one position is allowed)
+InpRiskMaxPositions=1
+InpRiskMaxMarginPct=0.0
+; 0 = the margin gate is OFF
+InpRiskMaxSpreadPoints=50
+InpRiskMinRR=1.5
+InpRiskMaxDailyLossMoney=50.0
+InpRiskEntrySlippageBufferPoints=0
+InpRiskDupBars=0
+InpRiskCooldownBars=0
+
+InpDecEnabled=true
+InpDecBrokenPolicy=1
+; 1=GBE_DEC_BUY  (0=NO_SIGNAL, 1=BUY, -1=SELL)
+InpDecUnbrokenPolicy=-1
+; -1=GBE_DEC_SELL (0=NO_SIGNAL, 1=BUY, -1=SELL)
+InpDecRequireControl=0
+; 0=GBE_CTRL_IGNORED  (0=IGNORED, 1=AGREE)
+InpDecMinStoryEvents=1
+InpDecMaxCandidates=1
+InpDecCooldownBars=0
+InpDecRequireCoherence=false
+InpDecAllowedDirection=0
+; 0=GBE_DEC_ALLOW_BOTH (0=BOTH, 1=BUY_ONLY, -1=SELL_ONLY)
+
+InpTestSignal=0
+; 0=GBE_TESTSIG_OFF  (0=OFF, 1=ALTERNATE). NEVER 1 in production: it fabricates signals.
+InpTestSignalAck=false

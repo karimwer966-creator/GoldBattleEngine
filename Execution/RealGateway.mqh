@@ -45,6 +45,11 @@
 // against a broker. See docs/PHASE_LOG.md.
 #define GBE_REAL_RECOVERY_SUPPORTED true
 
+// The one magic every production trade and every recovery decision assumes.
+// Kept as a named constant so the preset, Preflight and reconciliation cannot
+// drift apart: a wrong magic here is how one instance adopts another's trades.
+#define GBE_REQUIRED_MAGIC     20261201UL
+
 class CRealGateway : public CGBE_Gateway
 {
 private:
@@ -295,7 +300,24 @@ public:
          detail = "only the exact XAUUSD symbol is allow-listed for DEMO execution";
          return GBE_EXEC_R_SYMBOL_TRADE_DISABLED;
       }
-      if(m_magic == 0)    { detail = "magic is 0";             return GBE_EXEC_R_NOT_CONFIGURED; }
+      // Phase 5 / Q19: an EXACT magic is required, not merely a non-zero one.
+      //
+      // Previously only magic==0 was refused. A magic of 20261202 (a typo, or a
+      // second EA instance) passed every gate, and reconciliation would then
+      // treat that instance's positions as its own -- adopting, and later
+      // closing, trades belonging to a different run of the same account.
+      // GBE_REQUIRED_MAGIC is the single number the whole recovery path assumes.
+      if(m_magic == 0)
+      {
+         detail = "magic is 0 (not configured)";
+         return GBE_EXEC_R_NOT_CONFIGURED;
+      }
+      if(m_magic != GBE_REQUIRED_MAGIC)
+      {
+         detail = StringFormat("magic %I64u is not the required production magic %I64u; recovery would adopt another instance's positions",
+                               m_magic, GBE_REQUIRED_MAGIC);
+         return GBE_EXEC_R_BAD_INTENT;
+      }
       if(!GBE_REAL_RECOVERY_SUPPORTED)
       {
          detail = "RECOVERY_NOT_SUPPORTED: live order/deal state is not persisted or reconciled after restart";

@@ -91,3 +91,35 @@ A1 closed: see `docs/DECL_AUDIT_A1.md`. The audit instrument itself had to be
 repaired and validated before its result counted — its first version reported
 zero findings on a tree that does not compile.
 
+
+## Phase 4b — unverified capability flag
+
+`GBE_REAL_RECOVERY_SUPPORTED=true` as of commit `e36eda1` (the Phase 4b commit;
+the flag was flipped as its last change). Flipped without executed verification.
+
+Any production use requires Phase 6 tester evidence. If Phase 6 cannot execute,
+the flag must be reverted to `false` before shipping.
+
+Do not treat the flip as a claim that live recovery works. It is a statement
+that the code to reconcile against the broker now exists and is covered by
+written tests; no test in this repository has been run against a terminal.
+
+### Phase 5 — B1/B2/B3 resolutions
+
+- **B1 closed.** Recovered positions now get a real bar anchor from
+  `POSITION_TIME` via `GBE_ComputeOpenBar()`. The `if(opened_bar < 0) continue;`
+  guard in `ManageOpenPositions` — which silently disabled the timeout for every
+  recovered position — is removed. Without this, one distant-SL position would
+  hold the single `max_open` slot forever: F-02 reproduced on the live path.
+- **B2 closed (Option A: delete).** `stale_inflight_kept` / `stale_inflight_closed`
+  and the `inflight[]` parameter are deleted, not persisted. They could never
+  fire, because `m_close_in_flight` is not persisted and every restart therefore
+  presented an empty set. R8 was rewritten to assert the state is now
+  unrepresentable rather than constructing it by hand.
+- **B3 closed.** This section.
+
+### Phase 5 — G6 observation
+
+`CRealGateway::Preflight` rejects `magic == 0` only. A non-`0`, non-`20261201`
+magic passes every gate, and reconciliation would then adopt positions carrying
+that magic as our own. See `docs/PRESET_NOTES.md`.

@@ -53,9 +53,8 @@ void TestR1KeepAndResume()
    MkBroker(broker[0], 500, (int)GBE_BUY, 1990.0, 2020.0, 0.10, MAGIC, SYMBOL, 100);
 
    ulong persisted[1] = { 500 };
-   ulong inflight[0];
 
-   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 1, inflight, 0, 90);
+   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 1, 90);
    CHECK(r.kept == 1);
    CHECK(r.adopted == 0);
    CHECK(r.orphans == 0);
@@ -98,9 +97,8 @@ void TestR2NoPositions()
 
    BrokerPosition broker[0];
    ulong persisted[0];
-   ulong inflight[0];
 
-   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, inflight, 0, 777);
+   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, 777);
    CHECK(r.kept == 0 && r.adopted == 0 && r.orphans == 0 && r.ghosts == 0);
    CHECK(!r.orphan_blocking);
    CHECK(GBE_ReconOpenCount(r) == 0);
@@ -119,9 +117,8 @@ void TestR3AdoptOrphan()
    MkBroker(broker[0], 900, (int)GBE_SELL, 2010.0, 1980.0, 0.10, MAGIC, SYMBOL, 55);
 
    ulong persisted[0];                     // nothing loaded (corrupt file)
-   ulong inflight[0];
 
-   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, inflight, 0, -1);
+   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, -1);
    CHECK(r.adopted == 1);
    CHECK(r.kept == 0);
    CHECK(r.orphans == 0);
@@ -145,9 +142,8 @@ void TestR4OrphanNoProtection()
    MkBroker(broker[0], 901, (int)GBE_BUY, 0.0, 0.0, 0.10, MAGIC, SYMBOL, 60);
 
    ulong persisted[0];
-   ulong inflight[0];
 
-   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, inflight, 0, -1);
+   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, -1);
    CHECK(r.adopted == 0);                  // NOT adopted
    CHECK(r.orphans == 1);
    CHECK(r.orphan_blocking);               // blocking is ON
@@ -211,9 +207,8 @@ void TestR5GhostDropped()
 
    BrokerPosition broker[0];               // broker has nothing
    ulong persisted[2] = { 700, 701 };
-   ulong inflight[0];
 
-   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 2, inflight, 0, 123);
+   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 2, 123);
    CHECK(r.ghosts == 2);
    CHECK(r.kept == 0 && r.adopted == 0);
    CHECK(GBE_ReconOpenCount(r) == 0);      // nothing left open
@@ -235,18 +230,15 @@ void TestR6Idempotent()
    MkBroker(broker[2], 12, (int)GBE_BUY,  0.0,    0.0,    0.10, MAGIC, SYMBOL, 50);
 
    ulong persisted[2] = { 10, 99 };        // 10 kept, 99 ghost
-   ulong inflight[1]  = { 11 };
 
-   const ReconResult a = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 2, inflight, 1, 30);
-   const ReconResult b = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 2, inflight, 1, 30);
+   const ReconResult a = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 2, 30);
+   const ReconResult b = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 2, 30);
 
    CHECK(a.kept == b.kept);
    CHECK(a.adopted == b.adopted);
    CHECK(a.orphans == b.orphans);
    CHECK(a.ghosts == b.ghosts);
    CHECK(a.foreign == b.foreign);
-   CHECK(a.stale_kept == b.stale_kept);
-   CHECK(a.stale_closed == b.stale_closed);
    CHECK(a.orphan_blocking == b.orphan_blocking);
    CHECK(a.floor_bar == b.floor_bar);
    CHECK(GBE_ReconOpenCount(a) == GBE_ReconOpenCount(b));
@@ -261,7 +253,6 @@ void TestR6Idempotent()
    CHECK(a.kept == 1);            // 10
    CHECK(a.ghosts == 1);          // 99
    CHECK(a.orphans == 1);         // 12, no protection
-   CHECK(a.stale_kept == 1);      // 11 still open on the broker
    CHECK(a.orphan_blocking);
 }
 
@@ -277,9 +268,8 @@ void TestR7Foreign()
    MkBroker(broker[1], 801, (int)GBE_BUY,  1990.0, 2020.0, 0.10, MAGIC, "EURUSD");
 
    ulong persisted[0];
-   ulong inflight[0];
 
-   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, inflight, 0, -1);
+   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, -1);
    CHECK(r.foreign == 2);
    CHECK(r.adopted == 0);
    CHECK(r.kept == 0);
@@ -290,27 +280,42 @@ void TestR7Foreign()
 }
 
 // ---------------------------------------------------------------------------
-// R8. Stale in-flight: kept if the broker still has it, closed if it does not.
+// R8 — DELETED (B2, Option A).
 // ---------------------------------------------------------------------------
-void TestR8StaleInflight()
+// R8 asserted stale_inflight_kept / stale_inflight_closed. Neither could ever
+// fire: m_close_in_flight is not persisted, so every restart presented an empty
+// in-flight set. The test passed because it CONSTRUCTED the unreachable state by
+// hand, which is a coverage illusion -- it proved the classification worked on
+// input production can never produce.
+//
+// B2 resolution: the code path is deleted, not persisted. A close lives at most
+// close_confirm_bars (= timeout_bars) bars; a position that outlives a restart is
+// covered by KEEP/ADOPT (the broker still has it) or GHOST (it does not).
+//
+// What replaces it is the assertion that the unreachable state is now
+// UNREPRESENTABLE: there is no in-flight parameter to pass.
+void TestR8StaleInflightRemoved()
 {
-   Print("-- R8: stale in-flight tickets are classified both ways, no double count");
+   Print("-- R8 (B2): the stale-in-flight path is gone, not merely untested");
 
    BrokerPosition broker[1];
    MkBroker(broker[0], 60, (int)GBE_BUY, 1990.0, 2020.0, 0.10, MAGIC, SYMBOL, 20);
 
-   ulong persisted[1] = { 60 };            // it was persisted AND in flight
-   ulong inflight[2]  = { 60, 61 };        // 60 still open, 61 gone
+   ulong persisted[1] = { 60 };
 
-   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 1, inflight, 2, 10);
-   CHECK(r.kept == 1);                     // 60 is in both sets
-   CHECK(r.stale_kept == 1);               // ...and was in flight
-   CHECK(r.stale_closed == 1);             // 61 never came back
-   CHECK(r.ghosts == 0);                   // 61 was not persisted, so not a ghost
-   CHECK(GBE_ReconOpenCount(r) == 1);      // exactly one open, no double count
+   // The signature no longer has an in-flight set. A ticket that WAS in flight
+   // at the previous shutdown is now simply KEEP (broker has it) ...
+   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 1, 10);
+   CHECK(r.kept == 1);
+   CHECK(r.ghosts == 0);
+   CHECK(GBE_ReconOpenCount(r) == 1);
 
-   CHECK(CountVerdict(r, GBE_RECON_STALE_KEPT) == 1);
-   CHECK(CountVerdict(r, GBE_RECON_STALE_CLOSED) == 1);
+   // ... and a ticket that is gone is GHOST (broker does not have it).
+   BrokerPosition none[0];
+   const ReconResult g = GBE_Reconcile(MAGIC, SYMBOL, none, persisted, 1, 10);
+   CHECK(g.kept == 0);
+   CHECK(g.ghosts == 1);
+   CHECK(GBE_ReconOpenCount(g) == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -327,10 +332,9 @@ void TestR9StaleFloorAdopts()
    MkBroker(broker[0], 950, (int)GBE_BUY, 1990.0, 2020.0, 0.10, MAGIC, SYMBOL, 5000);
 
    ulong persisted[0];
-   ulong inflight[0];
    const long file_floor = 1000;           // older than the position
 
-   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, inflight, 0, file_floor);
+   const ReconResult r = GBE_Reconcile(MAGIC, SYMBOL, broker, persisted, 0, file_floor);
    CHECK(r.adopted == 1);                  // (b) trust the broker, adopt
    CHECK(r.ghosts == 0);
    CHECK(!r.orphan_blocking);

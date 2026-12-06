@@ -531,7 +531,18 @@ public:
          }
 
          // --- then the timeout, measured from the bar the position opened on ---
-         if(opened_bar < 0) continue;                 // no anchor: cannot age it
+         //
+         // B1: an anchor is now ALWAYS available for a managed position. Recovery
+         // computes it from POSITION_TIME (GBE_ComputeOpenBar) or falls back to
+         // the recovery bar, so `opened_bar` is never -1 here. The old
+         // `if(opened_bar < 0) continue;` silently disabled the timeout for every
+         // recovered position, which reproduced F-02 on the live path: one
+         // distant-SL trade would hold the single max_open slot forever.
+         //
+         // A negative opened_bar is legal and is NOT a missing anchor: when a
+         // position is older than this session, opened_bar = current_bar - shift
+         // is negative, and (bar - opened_bar) is then an age LARGER than the
+         // session length -- exactly right, and it closes on the first bar.
          if((bar - opened_bar) < (long)m_p.timeout_bars) continue;
 
          CloseAt(tk, GBE_CLOSE_TIMEOUT, gw);
