@@ -107,6 +107,25 @@ Recorded because two of them were reported before being disproved:
   The real defect was narrower (§CB-01) and is what was fixed. Withdrawn.
 - **Per-timeframe ATR "only re-weights events"** — false; it also changes
   detection thresholds. Corrected in the code comments and in the test.
+- **`UpdateTfAtr` fed a still-forming bar into the ATR** — a look-ahead leak I
+  introduced, then found and fixed. `CMarketData` holds every bar closed as of
+  the *load* time, not as of the M5 bar `T` being replayed, and `CMarketData::Bar`
+  indexes newest-first. So index 0 is the newest bar, which is exactly the one
+  still forming at a historical `T`. The scan skipped it with `continue` but then
+  applied `[fresh-1 .. 0]`, i.e. it applied that skipped bar *and* moved the
+  watermark onto it. Fixed by recording the first usable index and applying
+  `[first+fresh-1 .. first]`.
+  **Verified in Python** (not MQL5): a faithful model — frame loaded at a global
+  NOW, warm-up replaying T forward, D1/H4/H1/M15/M5, 600 M5 steps — gives
+  **5 mismatches vs a ground-truth "closed at T and newer than the watermark"
+  reference for the buggy version and 0 for the fixed one**, plus a
+  no-double-counting check. The old version was wrong once per timeframe, at the
+  first T where a higher-timeframe bar was forming. This code still has **no
+  MQL5 test**: `CMarketData` cannot be constructed without a terminal.
+- **My first Python harness for the above was itself wrong** — it filtered the
+  frame by `T` instead of by NOW, which made the buggy loop look correct. The
+  confirmation only appeared after the harness was made faithful. Recorded
+  because "test passes" from a bad harness is worse than no test.
 - **`BattleAtrSet *` as a function parameter** — a compile-breaker I introduced.
   MQL5 does not accept a pointer to a struct; every pointer in this codebase is
   to a *class* (`CMarketData *`). Replaced with tracker-owned members

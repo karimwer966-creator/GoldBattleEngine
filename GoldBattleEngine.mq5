@@ -447,19 +447,26 @@ void UpdateTfAtr(const datetime T)
       const int    n    = f.Count();
       const datetime last = g_atr_last[k];
 
-      // 1) how many bars are new and already closed at T (newest -> older)
+      // 1) find the newest closed-and-unconsumed bar, then walk older from there.
+      //    The `continue` above must NOT be folded into the range: index 0 is the
+      //    newest bar, which is the one still forming at T, so counting from
+      //    index 0 and then applying [fresh-1 .. 0] fed that forming bar into the
+      //    ATR and advanced the watermark onto it. Find the first usable index,
+      //    then count the contiguous run above it.
+      int first = -1;
       int fresh = 0;
       for(int s = 0; s < n; s++)
       {
-         if(!f.Bar(s, q)) break;
-         if(q.time + PeriodSeconds(tfp) > T) continue;   // still forming at T
+         if(!f.Bar(s, q)) break;                         // unusable record
+         if(q.time + PeriodSeconds(tfp) > T) continue;    // still forming at T
          if(q.time <= last) break;                       // reached already-consumed
+         if(first < 0) first = s;
          fresh++;
       }
       if(fresh == 0) continue;
 
-      // 2) apply them oldest-first so the ATR sees a chronological series
-      for(int j = fresh - 1; j >= 0; j--)
+      // 2) apply oldest-first so the ATR sees a chronological series
+      for(int j = first + fresh - 1; j >= first; j--)
       {
          if(!f.Bar(j, q)) continue;
          g_atr_tf[k].Update(q.high, q.low, q.close);
