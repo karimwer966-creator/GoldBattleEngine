@@ -121,7 +121,13 @@ private:
    void EndBar(const int reason)
    {
       m_last_reason = reason;
-      m_reason[reason]++;
+      // A reason outside the table must never index it: this is the one write
+      // that was unguarded (ApplyState and ReasonCount already check). A gateway
+      // or a future caller handing back an unset/foreign code would otherwise
+      // corrupt memory adjacent to the counters. Counted as UNKNOWN_OUTCOME so
+      // the bar is still accounted for and the anomaly is visible.
+      const int r = (reason >= 0 && reason < GBE_EXEC_MAX_REASONS) ? reason : GBE_EXEC_R_UNKNOWN_OUTCOME;
+      m_reason[r]++;
       MixBar();
    }
 

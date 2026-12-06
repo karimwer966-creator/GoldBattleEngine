@@ -1227,6 +1227,62 @@ void TestNeverSentIsNotTimeout()
    // path needs a gateway stub that acknowledges without filling.
 }
 
+// ---------------- CB-11: the reason table is a closed, bounded vocabulary ----
+// m_reason[] is indexed by ENUM_GBE_EXEC_REASON in three places. Two of them
+// already guard the index; EndBar() did not, so a foreign or negative code would
+// have written outside the table. These assertions pin the table's shape so a
+// future append cannot silently break the counting or the log vocabulary.
+void TestReasonTable()
+{
+   Print("-- Recon: CB-11 reason vocabulary is contiguous and bounded");
+
+   // Every value the enum defines must be unique and inside the table. Built by
+   // hand because MQL5 has no enum reflection: if a code is added, this test is
+   // meant to be edited alongside it.
+   const int all[] = {
+      GBE_EXEC_R_OK, GBE_EXEC_R_DISABLED, GBE_EXEC_R_NO_APPROVAL,
+      GBE_EXEC_R_NOT_CONFIGURED, GBE_EXEC_R_BAD_INTENT, GBE_EXEC_R_GATEWAY_REFUSED,
+      GBE_EXEC_R_GATEWAY_NOT_IMPLEMENTED, GBE_EXEC_R_GATEWAY_MISMATCH,
+      GBE_EXEC_R_MAX_OPEN, GBE_EXEC_R_DUPLICATE_INTENT, GBE_EXEC_R_ID_EXHAUSTED,
+      GBE_EXEC_R_TIMEOUT, GBE_EXEC_R_KILL_SWITCH, GBE_EXEC_R_REAL_SEND_LOCKED,
+      GBE_EXEC_R_TRADE_NOT_ALLOWED, GBE_EXEC_R_NOT_DEMO,
+      GBE_EXEC_R_SYMBOL_TRADE_DISABLED, GBE_EXEC_R_UNKNOWN_OUTCOME,
+      GBE_EXEC_R_IDENTITY_REPLAY, GBE_EXEC_R_PREFLIGHT_FAILED,
+      GBE_EXEC_R_REGISTRY_FULL, GBE_EXEC_R_RECOVERY_NOT_SUPPORTED,
+      GBE_EXEC_R_NEVER_SENT
+   };
+   const int n = ArraySize(all);
+   CHECK(n == GBE_EXEC_MAX_REASONS);          // no code without a table slot
+
+   int bad_range = 0, dupes = 0;
+   for(int i = 0; i < n; i++)
+   {
+      if(all[i] < 0 || all[i] >= GBE_EXEC_MAX_REASONS) bad_range++;
+      for(int j = i + 1; j < n; j++) if(all[i] == all[j]) dupes++;
+   }
+   CHECK(bad_range == 0);
+   CHECK(dupes == 0);
+
+   // Every slot is reachable: the codes must cover 0..MAX-1 exactly once.
+   bool seen[];
+   ArrayResize(seen, GBE_EXEC_MAX_REASONS);
+   ArrayInitialize(seen, false);
+   for(int i = 0; i < n; i++)
+      if(all[i] >= 0 && all[i] < GBE_EXEC_MAX_REASONS) seen[all[i]] = true;
+   int holes = 0;
+   for(int i = 0; i < GBE_EXEC_MAX_REASONS; i++) if(!seen[i]) holes++;
+   CHECK(holes == 0);
+
+   // ReasonCount must refuse anything outside the table instead of reading it.
+   ExecParams p;
+   MkParamsC(p);
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+   CHECK(x.ReasonCount(-1) == 0);
+   CHECK(x.ReasonCount(GBE_EXEC_MAX_REASONS) == 0);
+   CHECK(x.ReasonCount(GBE_EXEC_MAX_REASONS + 1000) == 0);
+}
+
 void OnStart()
 {
    g_tests_run = 0;
@@ -1249,5 +1305,6 @@ void OnStart()
    TestCounterConservation();     // R5
    TestNoRetcodeIsUnknown();      // CB-02
    TestNeverSentIsNotTimeout();   // CB-09
+   TestReasonTable();             // CB-11
    GBE_Summary();
 }
