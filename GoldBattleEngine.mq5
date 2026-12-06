@@ -484,6 +484,82 @@ void UpdateTfAtr(const datetime T)
    }
 }
 
+// كشف أحداث المعركة لشمعة M5 مغلقة. يُستدعى قبل تحديث ATR (ATR قبل الشمعة).
+// مزامنة المستويات في Intelligence/LevelSync.mqh (مختبَرة في TestLevels).
+int Detect(const MqlRates &r, CEventIdGenerator &ids)
+{
+   if(!g_detect || !g_atr.IsReady()) return 0;
+   GBE_SyncLevels(g_book, g_data, r.time);
+   const int nl = g_book.Collect(g_levels);
+   if(InpAtrPerTimeframe)
+   {
+      // Refresh the tracker's table from the per-timeframe ATRs. A timeframe
+      // whose ATR is not ready yet is left unset, so the tracker falls back to
+      // the M5 ATR for its levels rather than inventing a value.
+      for(int k = 0; k < GBE_NTF; k++)
+         g_battles.SetAtr(k, g_atr_tf[k].IsReady() ? g_atr_tf[k].Value() : 0.0);
+   }
+   return g_battles.OnBar(r, g_atr.Value(), g_levels, nl, ids, g_out);
+}
+
+// Warm-up: يُمرّر التاريخ المحمّل على ATR وعلى الكواشف (لتتكوّن النوافذ والمعارك).
+// الأحداث الناتجة لا تُسجّل ولا تستخدم مولّد المعرّفات الحقيقي؛ تُغذّى فقط لآلة
+// حالة السوق كي تبدأ من حالة تاريخية متسقة. لا يُغذّى محلّل السيطرة هنا لأن أحداث
+// warm-up ليست في EventStore، فتغذيتها تجعل نتيجة السيطرة غير قابلة لإعادة الإنتاج.
+// عدّادات المتتبّع (created/expired/evicted) تشمل الـ warm-up، فتُؤخذ لقطة منها هنا
+// لمقارنة أحداث النهاية المسجّلة بما حدث بعد الـ warm-up فقط.
+void WarmUp(CMarketData *m5)
+{
+   MqlRates r;
+   CEventIdGenerator scratch;
+   const int n = m5.Count();
+   for(int s = n - 1; s >= 0; s--)
+   {
+      if(!m5.Bar(s, r))
+      {
+         g_data_bad++;
+         if(g_data_bad <= 5) PrintFormat("[DATA] INVALID_MARKET_DATA | warm-up bar unreadable (shift %d); execution will remain blocked", s);
+         continue;
+      }
+      if(!GBE_ValidClosedRatesBar(r))
+      {
+         g_data_bad++;
+         if(g_data_bad <= 5) PrintFormat("[DATA] INVALID_MARKET_DATA | warm-up OHLC invalid (shift %d); execution will remain blocked", s);
+         continue;
+      }
+      const int ne = Detect(r, scratch);
+      for(int j = 0; j < ne; j++) g_sm.Process(g_out[j]);
+      g_sm.OnBarClose(r.time);
+      g_atr.Update(r.high, r.low, r.close);
+      if(InpAtrPerTimeframe) UpdateTfAtr(r.time);
+   }
+   if(g_detect)
+   {
+      g_w_created = g_battles.Created();
+      g_w_expired = g_battles.Expired();
+      g_w_evicted = g_battles.Evicted();
+   }
+   g_warm = true;
+   PrintFormat("[WARMUP] bars=%d | ATR ready=%s | active battles=%d",
+               n, g_atr.IsReady() ? "yes" : "no", g_detect ? g_battles.ActiveCount() : 0);
+   if(InpAtrPerTimeframe)
+   {
+      // CB-05 is opt-in, so its degradation must be visible, never silent: a
+      // timeframe whose ATR needs more history than InpM5Bars covers falls back
+      // to the M5 ATR for its levels, which is exactly the behaviour the flag is
+      // meant to replace. Name the timeframes that did not make it.
+      string ready_tf = "", fallback_tf = "";
+      for(int k = 0; k < GBE_NTF; k++)
+      {
+         const string nm = TfShort(k);   // g_book.Tf(k) is always GBE_NTF order
+         if(g_atr_tf[k].IsReady()) { if(ready_tf    != "") ready_tf    += ","; ready_tf    += nm; }
+         else                      { if(fallback_tf != "") fallback_tf += ","; fallback_tf += nm; }
+      }
+      PrintFormat("[WARMUP] per-tf ATR: ready=%s | fallback to M5 ATR=%s | note: raise InpM5Bars if a higher timeframe is missing",
+                  (ready_tf == "" ? "none" : ready_tf), (fallback_tf == "" ? "none" : fallback_tf));
+   }
+}
+
 // إغلاق شمعة في محلّل الـ Replay (نفس ما يفعله المسار الحي بعد تغذية الشمعة)
 void ReplayCloseBar(CControlAnalyzer &rp, const datetime t, ENUM_GBE_CONTROL &prev, long &flips)
 {
