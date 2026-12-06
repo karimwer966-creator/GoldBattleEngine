@@ -134,7 +134,7 @@ enum ENUM_GBE_TESTSIG
 
 input bool               InpExecEnabled         = false;   // تشغيل التنفيذ (يحتاج InpRiskEnabled)
 input int                InpExecMaxOpen         = 0;       // أقصى ما تفتحه البوابة (0 = غير مهيّأ ⇒ رفض)
-input int                InpExecTimeoutBars     = 0;       // مهلة العملية بالشموع (0 = غير مهيّأ ⇒ رفض)
+input int                InpExecTimeoutBars     = 12;      // مهلة الصفقة المفتوحة بالشموع (12 = افتراضي الإنتاج، 0 = غير مهيّأ ⇒ رفض)
 input int                InpExecDedupBars       = 0;       // نافذة منع تكرار النية (0 = مطفأة)
 input bool               InpExecKillSwitch      = false;   // مفتاح إيقاف: يرفض كل شيء أولاً
 input bool               InpExecReleaseLock     = false;   // قفل الإفراج (true فقط لاختبار تجريبي صريح)
@@ -1727,6 +1727,12 @@ int OnInit()
                   InpExecDemoOnly ? "yes" : "no", InpExecKillSwitch ? "ON" : "off",
                   g_xp.max_open, g_xp.timeout_bars, g_xp.dedup_bars, GBE_Hex64(g_fp_exec));
 
+   // P1/C3: the timeout has exactly ONE source. This line states the value and
+   // where it came from, so a log can never again leave the effective timeout
+   // ambiguous between the input default, the .set file and the code.
+   PrintFormat("[EXEC] timeout_bars=%d (source=InpExecTimeoutBars, production default=%d) | applies to: unfilled orders (Cancel/EXPIRED) and filled positions (CLOSED_BY_TIMEOUT)",
+               g_xp.timeout_bars, 12);
+
    // سطران جديدان: مجموعتا [INIT] و[SAFETY] (مفردات أسباب الرفض المسماة).
    PrintFormat("[INIT] v1.20 phase 7 | symbol=%s digits=%d point=%.5f | timeframes=D1,H4,H1,M15,M5 (top-down) | ATR(%d) seeded=%s | layers: detect=%s control=%s story=%s decision=%s risk=%s exec=%s(%s) | caps: journal=%d registry=%d deals=%d | config=%s",
                _Symbol,
@@ -1947,8 +1953,28 @@ void OnTick()
                   g_store_exec_block_noted = true;
                }
             }
-            if(g_exec_real) g_exec.OnBar(rr_dec, g_gw_real, g_sym_hash);
-            else            g_exec.OnBar(rr_dec, g_gw_mock, g_sym_hash);
+            // Phase 3: the close loop needs the bar's executable quote. A BUY is
+            // judged on the bid and a SELL on the ask (see GBE_LevelHit), so both
+            // are passed and neither is derived from close[].
+            // Phase 3: the close loop needs an executable quote. The risk block
+            // above has its own bid/ask, but they are scoped to that block and
+            // are only fetched when a spread/margin gate is configured -- so they
+            // are NOT reused here. This is the terminal's current quote at the
+            // moment the new bar opens, which is the price the previous bar's
+            // positions would actually be closed at.
+            //
+            // An unusable quote becomes 0/0 on purpose: GBE_LevelHit then closes
+            // nothing rather than guessing, and only the bar-based timeout can
+            // still act. Never derive a close price from close[] instead.
+            double exec_bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+            double exec_ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+            if(!(exec_bid > 0.0) || !(exec_ask > 0.0) || exec_ask < exec_bid)
+            {
+               exec_bid = 0.0;
+               exec_ask = 0.0;
+            }
+            if(g_exec_real) g_exec.OnBar(rr_dec, g_gw_real, g_sym_hash, exec_bid, exec_ask);
+            else            g_exec.OnBar(rr_dec, g_gw_mock, g_sym_hash, exec_bid, exec_ask);
             if(InpExecLogEveryBar)
                PrintFormat("[EXEC] bar=%s reason=%s intents=%I64d filled=%I64d rejected=%I64d open=%d",
                            TimeToString(r.time, TIME_DATE|TIME_MINUTES), ExecReasonName(g_exec.LastReason()),
@@ -2121,6 +2147,16 @@ void OnDeinit(const int reason)
    }
    if(g_exec_on)
    {
+      // Phase 3 / G1 / G2: the close-path verdict on one line.
+      {
+         const int still_open = g_exec_real ? g_gw_real.OpenCount() : g_gw_mock.OpenCount();
+         PrintFormat("[EXEC] closes | opened_filled=%I64d | closed=%I64d (sl=%I64d tp=%I64d timeout=%I64d) | close_failed=%I64d | still_open=%d | no_dangling=%s | timeout_bars=%d",
+                     g_exec.Filled(), g_exec.Closed(),
+                     g_exec.ClosedBySl(), g_exec.ClosedByTp(), g_exec.ClosedByTimeout(),
+                     g_exec.CloseFailed(), still_open,
+                     (still_open == 0) ? "YES" : "NO",
+                     g_xp.timeout_bars);
+      }
       Transaction tx;
       tx.Reset();
       const bool has = g_exec.JournalAt(0, tx);

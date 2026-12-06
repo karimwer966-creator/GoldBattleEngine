@@ -365,19 +365,114 @@ public:
       m_deal_no_volume = 0;
       m_overfilled = 0;
       m_overfill_volume = 0.0;
+      m_closed = 0;
+      m_close_sl = 0;
+      m_close_tp = 0;
+      m_close_timeout = 0;
+      m_close_failed = 0;
       m_reg.Reset();
       m_ledger.Reset();
       ResetHash();
    }
 
+   // ---------------------------------------------------------------------
+   // Phase 3 / F-03: close management. The gap this fills.
+   //
+   // ExpireOld() above only ages UNFILLED reservations (PENDING/SENT/ACCEPTED).
+   // A position that FILLED was never revisited by anything, so with a mock
+   // gateway that fills instantly every trade lived until Cancel() -- forever.
+   // InpExecTimeoutBars had no effect on a filled position at all.
+   //
+   // This pass runs BEFORE the new-intent gates on purpose: capacity freed here
+   // is available to this same bar's decision, which is what makes the MAX_OPEN
+   // latch stop mattering after the first trade.
+   //
+   // Price: the caller supplies the bar's quote. 0 = no quote was available,
+   // in which case SL/TP is skipped rather than guessed and only the bar-based
+   // timeout can still act.
+   // ---------------------------------------------------------------------
+   void ManageOpenPositions(const long bar, CGBE_Gateway &gw,
+                            const double bid, const double ask)
+   {
+      if(m_p.timeout_bars <= 0) return;
+
+      ulong tickets[];
+      const int n = gw.OpenTickets(tickets, GBE_EXEC_REGISTRY_CAP);
+      for(int i = 0; i < n; i++)
+      {
+         const ulong tk = tickets[i];
+
+         int    dir = 0;
+         double sl = 0.0, tp = 0.0, px = 0.0;
+         long   opened_bar = -1;
+         if(!gw.OpenPositionOf(tk, dir, sl, tp, px, opened_bar)) continue;
+
+         // --- SL/TP first: a level hit is a stronger fact than elapsed time ---
+         // The same free function serves both gateways; there is no second copy
+         // of the side logic anywhere.
+         if(bid > 0.0 || ask > 0.0)
+         {
+            const ENUM_GBE_CLOSE_REASON hit =
+               GBE_LevelHit((ENUM_GBE_DECISION)dir, sl, tp, bid, ask);
+            if(hit != GBE_CLOSE_NONE)
+            {
+               if(CloseAt(tk, hit, gw)) continue;     // closed; do not also time it out
+            }
+         }
+
+         // --- then the timeout, measured from the bar the position opened on ---
+         if(opened_bar < 0) continue;                 // no anchor: cannot age it
+         if((bar - opened_bar) < (long)m_p.timeout_bars) continue;
+
+         CloseAt(tk, GBE_CLOSE_TIMEOUT, gw);
+      }
+   }
+
+   // One close attempt, with the accounting. Returns true when the gateway
+   // confirms the position is no longer open.
+   bool CloseAt(const ulong ticket, const ENUM_GBE_CLOSE_REASON why, CGBE_Gateway &gw)
+   {
+      GatewayAck ack;
+      ack.Reset();
+      if(gw.ClosePosition(ticket, why, ack))
+      {
+         m_closed++;
+         if(why == GBE_CLOSE_SL)      m_close_sl++;
+         if(why == GBE_CLOSE_TP)      m_close_tp++;
+         if(why == GBE_CLOSE_TIMEOUT) m_close_timeout++;
+         return true;
+      }
+      // A close the gateway refused (already closed, not ours, locked) is NOT
+      // retried: the next bar re-evaluates from live state, so a transient
+      // refusal resolves itself and a permanent one stays visible as a refusal.
+      m_close_failed++;
+      return false;
+   }
+
    // One call per closed bar, after CRiskManager::Evaluate for the same bar.
+   //
+   // Three-argument form: unchanged behaviour, no close management. Kept because
+   // 92 existing call sites and every existing test use it, and none of them has
+   // a quote to judge SL/TP against. It does NOT silently skip closes that the
+   // five-argument form would make -- it simply cannot make them, which is why
+   // the EA always calls the five-argument form.
    void OnBar(const RiskResult &risk, CGBE_Gateway &gw, const ulong symbol_hash)
+   {
+      OnBar(risk, gw, symbol_hash, 0.0, 0.0);
+   }
+
+   // Five-argument form: same pipeline, plus SL/TP/timeout closure for positions
+   // the gateway reports as open. bid/ask are the bar's executable quote; 0/0
+   // means "no quote", which closes nothing rather than guessing.
+   void OnBar(const RiskResult &risk, CGBE_Gateway &gw, const ulong symbol_hash,
+              const double bid, const double ask)
    {
       m_bars++;
       const long bar = m_bar_base + (m_bars - 1);
       m_last = -1;
       m_reg.ReleaseTerminal();     // only reservations that are provably finished
       ExpireOld(bar, gw);
+      ManageOpenPositions(bar, gw, bid, ask);
 
       // The intent is a byte-for-byte copy of the approved risk result.
       OrderIntent in;
@@ -640,6 +735,14 @@ public:
    long  Filled()    const { return m_filled; }
    long  FilledMock() const { return m_filled_mock; }
    long  FilledDemo() const { return m_filled_demo; }
+   long  Closed()          const { return m_closed; }
+   long  ClosedBySl()      const { return m_close_sl; }
+   long  ClosedByTp()      const { return m_close_tp; }
+   long  ClosedByTimeout() const { return m_close_timeout; }
+   long  CloseFailed()     const { return m_close_failed; }
+   // G1 as a predicate rather than a printed opinion: the gateway must hold no
+   // position at the end of a run.
+   bool  NoDanglingPositions(CGBE_Gateway &gw) const { return gw.OpenCount() == 0; }
    long  Rejected()  const { return m_rejected; }
    long  Expired()   const { return m_expired; }
    long  Overwritten() const { return m_overwritten; }

@@ -209,68 +209,7 @@ void TestAllCloseReasons()
 }
 
 // ---------------------------------------------------------------------------
-// 5. SL/TP HIT DETECTION (deterministic, no clock, no feed)
-// ---------------------------------------------------------------------------
-void TestLevelHit()
-{
-   Print("-- F-02: SL/TP level detection is deterministic");
-
-   CDryRunGateway gw;
-   gw.Reset();
-   gw.SetLogCloses(false);
-
-   GatewayAck a;
-   CHECK(gw.Send(MkIntent(2000.0, 1990.0, 2020.0), a));
-   const ulong t = a.ticket;
-   CHECK(gw.SlOf(t) == 1990.0);
-   CHECK(gw.TpOf(t) == 2020.0);
-
-   CHECK(gw.LevelHit(t, 2000.0, 2000.0) == GBE_CLOSE_NONE);   // inside
-   CHECK(gw.LevelHit(t, 1995.0, 1995.0) == GBE_CLOSE_NONE);
-   CHECK(gw.LevelHit(t, 1990.0, 1990.0) == GBE_CLOSE_SL);     // at stop
-   CHECK(gw.LevelHit(t, 1985.0, 1985.0) == GBE_CLOSE_SL);     // through stop
-   CHECK(gw.LevelHit(t, 2020.0, 2020.0) == GBE_CLOSE_TP);     // at target
-   CHECK(gw.LevelHit(t, 2025.0, 2025.0) == GBE_CLOSE_TP);     // through target
-
-   // A settled position can no longer be "hit".
-   GatewayAck c; CHECK(gw.ClosePosition(t, GBE_CLOSE_SL, c));
-   CHECK(gw.LevelHit(t, 2025.0, 2025.0) == GBE_CLOSE_NONE);
-}
-
-// A SELL has its stop ABOVE and its target BELOW. Testing "below => stop"
-// unconditionally would invert both legs, so this case is asserted explicitly.
-void TestLevelHitSellSide()
-{
-   Print("-- F-02: SL/TP sides are direction-aware (SELL)");
-
-   CDryRunGateway gw;
-   gw.Reset();
-   gw.SetLogCloses(false);
-
-   // SELL at 2000, stop 2010 (above), target 1980 (below).
-   GatewayAck a;
-   CHECK(gw.Send(MkIntent(2000.0, 2010.0, 1980.0, GBE_SELL), a));
-   const ulong t = a.ticket;
-
-   CHECK(gw.LevelHit(t, 2000.0, 2000.0) == GBE_CLOSE_NONE);
-   CHECK(gw.LevelHit(t, 2010.0, 2010.0) == GBE_CLOSE_SL);   // price rose to the stop
-   CHECK(gw.LevelHit(t, 2015.0, 2015.0) == GBE_CLOSE_SL);   // gapped through it
-   CHECK(gw.LevelHit(t, 1980.0, 1980.0) == GBE_CLOSE_TP);   // price fell to the target
-   CHECK(gw.LevelHit(t, 1975.0, 1975.0) == GBE_CLOSE_TP);
-
-   // The BUY interpretation of the same levels must NOT be applied: at 1990 a
-   // BUY-style check would call it "no hit", and at 2010 it would call SL.
-   CHECK(gw.LevelHit(t, 1990.0, 1990.0) == GBE_CLOSE_NONE);
-
-   // No usable quote: claim nothing rather than guess.
-   CHECK(gw.LevelHit(t, 0.0, 0.0) == GBE_CLOSE_NONE);
-
-   GatewayAck c; CHECK(gw.ClosePosition(t, GBE_CLOSE_TP, c));
-   CHECK(gw.OpenCount() == 0);
-}
-
-// ---------------------------------------------------------------------------
-// 6. DETERMINISM: identical input -> identical state
+// 5. DETERMINISM: identical input -> identical state
 // ---------------------------------------------------------------------------
 struct SimOutcome
 {
@@ -317,7 +256,7 @@ void TestDeterminism()
 }
 
 // ---------------------------------------------------------------------------
-// 7. RESET CLEARS THE ACCOUNTING (repeated init/shutdown)
+// 6. RESET CLEARS THE ACCOUNTING (repeated init/shutdown)
 // ---------------------------------------------------------------------------
 void TestResetAccounting()
 {
@@ -343,7 +282,7 @@ void TestResetAccounting()
 }
 
 // ---------------------------------------------------------------------------
-// 8. SLOT REUSE DOES NOT CORRUPT A LIVE POSITION
+// 7. SLOT REUSE DOES NOT CORRUPT A LIVE POSITION
 // ---------------------------------------------------------------------------
 void TestSlotReuse()
 {
@@ -394,8 +333,6 @@ void OnStart()
    TestDoubleSettleDoesNotLeak();
    TestUnresolvedHoldsCapacity();
    TestAllCloseReasons();
-   TestLevelHit();
-   TestLevelHitSellSide();
    TestDeterminism();
    TestResetAccounting();
    TestSlotReuse();

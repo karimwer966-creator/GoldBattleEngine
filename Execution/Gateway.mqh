@@ -16,72 +16,6 @@
 
 #include "ExecTypes.mqh"
 
-// F-02: the SIMULATED position lifecycle. Before this existed, m_open[] in
-// CDryRunGateway was set by Send() and cleared only by Cancel(), so nothing but
-// an explicit cancel could ever free capacity and max_open=1 latched the gateway
-// shut after the first fill (1,531 approvals -> 1 intent, MAX_OPEN=1530).
-//
-// Applies to the simulated gateway only. CRealGateway::OpenCount() is derived
-// from live broker positions, so the real path never had this defect and this
-// state machine must not be mistaken for broker truth.
-enum ENUM_GBE_SIM_STATE
-{
-   GBE_SIM_OPEN    = 0,   // sent, holding capacity
-   GBE_SIM_CLOSED  = 1,   // terminated by one of the close reasons
-   GBE_SIM_CANCELLED = 2  // terminated by Cancel(): never was a position
-};
-
-// How a simulated position ended. Every one of these releases capacity exactly
-// once and emits one [DEAL] close line.
-enum ENUM_GBE_CLOSE_REASON
-{
-   GBE_CLOSE_NONE     = 0,
-   GBE_CLOSE_SL       = 1,
-   GBE_CLOSE_TP       = 2,
-   GBE_CLOSE_TIMEOUT  = 3,
-   GBE_CLOSE_MANUAL   = 4,
-   GBE_CLOSE_RECOVERY = 5,
-   GBE_CLOSE_CANCEL   = 6    // Cancel() on a still-open simulated order
-};
-
-string GBE_CloseReasonName(const ENUM_GBE_CLOSE_REASON r)
-{
-   switch(r)
-   {
-      case GBE_CLOSE_SL:       return "CLOSED_BY_SL";
-      case GBE_CLOSE_TP:       return "CLOSED_BY_TP";
-      case GBE_CLOSE_TIMEOUT:  return "CLOSED_BY_TIMEOUT";
-      case GBE_CLOSE_MANUAL:   return "CLOSED_BY_MANUAL";
-      case GBE_CLOSE_RECOVERY: return "CLOSED_BY_RECOVERY";
-      case GBE_CLOSE_CANCEL:   return "CANCELLED";
-   }
-   return "NONE";
-}
-
-// Running account of every simulated close, so the acceptance gate "every
-// opened trade has a matching [DEAL] close" can be asserted instead of eyeballed.
-struct SimCloseTally
-{
-   long by_reason[7];   // indexed by ENUM_GBE_CLOSE_REASON
-   long closed;
-   long cancelled;
-   long opened;
-
-   void Reset()
-   {
-      ArrayInitialize(by_reason, 0);
-      closed = 0; cancelled = 0; opened = 0;
-   }
-   void Count(const ENUM_GBE_CLOSE_REASON r)
-   {
-      if(r < 0 || r > 6) return;
-      by_reason[r]++;
-      if(r == GBE_CLOSE_CANCEL) cancelled++; else closed++;
-   }
-   // G2: every opened simulated trade reached exactly one terminal state.
-   bool Balanced() const { return opened == closed + cancelled; }
-};
-
 // Base class: every virtual method fails closed, so an unknown gateway can
 // never place anything. MQL5 has no pure-virtual syntax, and this is why.
 class CGBE_Gateway
@@ -146,6 +80,7 @@ private:
    double             m_sl[GBE_EXEC_JOURNAL_CAP];
    double             m_tp[GBE_EXEC_JOURNAL_CAP];
    int                m_dir[GBE_EXEC_JOURNAL_CAP];   // ENUM_GBE_DECISION: SL/TP sides depend on it
+   long               m_bar[GBE_EXEC_JOURNAL_CAP];   // bar the simulated position opened on
    ENUM_GBE_SIM_STATE m_state[GBE_EXEC_JOURNAL_CAP];
    int                m_n;              // slots ever used (<= capacity)
    int                m_open_count;
@@ -173,8 +108,14 @@ private:
       m_open_count--;
       m_tally.Count(why);
       if(m_log_closes)
-         PrintFormat("[DEAL] order=%I64u | %s | price=%.5f | volume=simulated | open_after=%d | simulated position is a local simulation, NOT a broker fill",
-                     m_ticket[idx], GBE_CloseReasonName(why), m_price[idx], m_open_count);
+         // P2/C1: field 2 is a mandatory discriminator token, never a number.
+         // The broker shape starts `order=<n> | deal=<n>`; this one starts
+         // `sim_close | order=<n>`. A parser that splits on " | " and looks up
+         // the FIRST token of each field therefore reads "sim_close" here and
+         // "order"/"deal" there, so the two can never be mistaken for each
+         // other even though both carry the [DEAL] prefix. See docs/DEAL_FORMAT.md.
+         PrintFormat("[DEAL] sim_close | order=%I64u | ticket=%I64u | reason=%s | price=%.5f | volume=simulated | open_after=%d | simulated close is a local simulation, NOT a broker fill",
+                     m_ticket[idx], m_ticket[idx], GBE_CloseReasonName(why), m_price[idx], m_open_count);
       return true;
    }
 
@@ -206,6 +147,7 @@ public:
          m_sl[i] = 0.0;
          m_tp[i] = 0.0;
          m_dir[i] = 0;
+         m_bar[i] = -1;
          m_state[i] = GBE_SIM_CANCELLED;   // never-used slots hold no capacity
       }
    }
@@ -276,6 +218,7 @@ public:
       m_sl[idx]     = in.sl_price;
       m_tp[idx]     = in.tp_price;
       m_dir[idx]    = (int)in.direction;
+      m_bar[idx]    = in.bar_index;
       m_state[idx]  = GBE_SIM_OPEN;
       m_open_count++;
       m_tally.opened++;
@@ -314,43 +257,56 @@ public:
       return true;
    }
 
-   // Same entry point the executor will use against any gateway.
+   // Same entry point the executor uses against any gateway.
+   //
+   // 3c: the non-OPEN guard is what makes a broker close confirmation safe to
+   // route here. If 3a/3b already closed this ticket (or Cancel() did), the
+   // state is no longer OPEN and Settle() returns false without decrementing,
+   // so a later OnTradeTransaction cannot double-release the same capacity.
+   // CloseSimulated() therefore never needs a separate "already closed" check.
    virtual bool ClosePosition(const ulong ticket, const ENUM_GBE_CLOSE_REASON why,
                               GatewayAck &ack)
    {
       return CloseSimulated(ticket, why, ack);
    }
 
-   // Probe used by tests to drive SL/TP closure deterministically without a
-   // clock or a price feed: is this simulated position beyond one of its levels?
-   // SL and TP sit on OPPOSITE sides depending on direction: for a BUY the stop
-   // is below and the target above; for a SELL the stop is above and the target
-   // below. Testing "below => SL" unconditionally would invert both legs on a
-   // SELL, so direction is stored at Send() and used here.
-   // A BUY is exited at the bid, a SELL at the ask (the price you can actually
-   // get); the other side is accepted too so a gap through the level still
-   // registers rather than being missed.
-   ENUM_GBE_CLOSE_REASON LevelHit(const ulong ticket, const double bid,
-                                  const double ask) const
+   // Where the position stands, for the executor's close loop. Returns false if
+   // the ticket is unknown to this gateway (closed, cancelled, or never ours),
+   // so a caller cannot act on a position it cannot see.
+   virtual bool OpenPositionOf(const ulong ticket, int &direction, double &sl,
+                               double &tp, double &price, long &bar_index) const
+   {
+      return false;                                   // fail closed: nothing to manage
+   }
+
+   // 3a/3b: everything the executor's close loop needs about a live simulated
+   // position, in one call, so it never reaches into the gateway's arrays.
+   virtual bool OpenPositionOf(const ulong ticket, int &direction, double &sl,
+                               double &tp, double &price, long &bar_index) const
    {
       const int i = SlotOf(ticket);
-      if(i < 0 || m_state[i] != GBE_SIM_OPEN) return GBE_CLOSE_NONE;
+      if(i < 0 || m_state[i] != GBE_SIM_OPEN) return false;
+      direction = m_dir[i];
+      sl        = m_sl[i];
+      tp        = m_tp[i];
+      price     = m_price[i];
+      bar_index = m_bar[i];
+      return true;
+   }
 
-      const bool is_buy = (m_dir[i] == (int)GBE_BUY);
-      const double exit_px = is_buy ? bid : ask;
-      if(exit_px <= 0.0) return GBE_CLOSE_NONE;          // no usable quote: claim nothing
-
-      if(m_sl[i] > 0.0)
+   // Tickets this gateway currently holds open, for the close loop to iterate.
+   int OpenTickets(ulong &out[], const int max_n) const
+   {
+      if(max_n <= 0) return 0;
+      ArrayResize(out, 0);
+      int n = 0;
+      for(int i = 0; i < m_n && n < max_n; i++)
       {
-         if(is_buy  && exit_px <= m_sl[i]) return GBE_CLOSE_SL;
-         if(!is_buy && exit_px >= m_sl[i]) return GBE_CLOSE_SL;
+         if(m_state[i] != GBE_SIM_OPEN) continue;
+         ArrayResize(out, n + 1);
+         out[n++] = m_ticket[i];
       }
-      if(m_tp[i] > 0.0)
-      {
-         if(is_buy  && exit_px >= m_tp[i]) return GBE_CLOSE_TP;
-         if(!is_buy && exit_px <= m_tp[i]) return GBE_CLOSE_TP;
-      }
-      return GBE_CLOSE_NONE;
+      return n;
    }
 
    double PriceOf(const ulong ticket) const
