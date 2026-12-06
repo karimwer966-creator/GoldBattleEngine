@@ -2105,6 +2105,19 @@ void OnDeinit(const int reason)
       for(int reason = 0; reason < GBE_RISK_MAX_REASONS; reason++)
          PrintFormat("[RISK] reason_count | reason=%s count=%I64d",
                      RiskReasonName(reason), g_risk.ReasonCount(reason));
+
+      // F-01 / G4: the four buckets, with the invariant stated as a verdict on
+      // the same line so a reader cannot mistake a mismatch for a rounding
+      // difference. bars = approved + the four buckets, or sum_matches=NO.
+      const long bucket_sum = g_risk.RefusalsGenuine() + g_risk.UpstreamSilence()
+                            + g_risk.RequestInvalid()  + g_risk.EnvUnknown();
+      PrintFormat("[RISK] buckets | refusals_genuine=%I64d | upstream_silence=%I64d | request_invalid=%I64d | env_unknown=%I64d | total_bars=%I64d | approved=%I64d | sum_matches=%s | double_count=%I64d",
+                  g_risk.RefusalsGenuine(), g_risk.UpstreamSilence(),
+                  g_risk.RequestInvalid(), g_risk.EnvUnknown(),
+                  g_risk.Bars(), g_risk.Approved(),
+                  (bucket_sum + g_risk.Approved() == g_risk.Bars() &&
+                   g_risk.DoubleCount() == 0) ? "YES" : "NO",
+                  g_risk.DoubleCount());
    }
    if(g_exec_on)
    {

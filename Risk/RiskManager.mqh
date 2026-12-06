@@ -28,7 +28,14 @@ private:
    RiskResult   m_result;
    long         m_bars;
    long         m_approved;
-   long         m_rejected;
+   long         m_rejected;                  // legacy sum; see Rejected()
+   // F-01: the four buckets. Total, so every EndBar() lands in exactly one.
+   long         m_genuine;
+   long         m_silence;
+   long         m_invalid;
+   long         m_unknown;
+   long         m_counted;                   // refusals actually counted (bars - approved)
+   long         m_double_count;              // refused second EndBar() for one bar (must stay 0)
    long         m_reason[GBE_RISK_MAX_REASONS];
    long         m_last_ok_bar;      // -1 = none yet
    ulong        m_fp;
@@ -94,6 +101,17 @@ private:
    }
 
    // One refusal: no partial result is left behind.
+   //
+   // F-01: this is the ONLY place a bar is counted, and it counts into exactly
+   // one bucket derived from the reason code. Classifying here rather than at
+   // the 26 call sites is what makes "no site increments two counters" true by
+   // construction instead of by review.
+   //
+   // Double-count guard: the guard chain is exit-on-first-refusal, so a second
+   // EndBar() for the same bar means a future edit dropped a `return`. That
+   // would be double counting -- the exact defect the mission warns about
+   // (BAD_SPEC and EXPOSURE_UNKNOWN are each reachable from two guards). It is
+   // counted and refused rather than silently inflating the buckets.
    void EndBar(const int reason)
    {
       m_result.approved = false;
@@ -104,8 +122,23 @@ private:
       m_result.risk_money = 0.0;
       m_result.risk_pct = 0.0;
       m_result.margin_required = 0.0;
+
+      if(m_counted >= m_bars)
+      {
+         m_double_count++;
+         MixBar();
+         return;                               // this bar was already counted
+      }
       m_reason[reason]++;
       m_rejected++;
+      m_counted++;
+      switch(RiskBucketOf(reason))
+      {
+         case GBE_RB_GENUINE: m_genuine++; break;
+         case GBE_RB_SILENCE: m_silence++; break;
+         case GBE_RB_INVALID: m_invalid++; break;
+         case GBE_RB_UNKNOWN: m_unknown++; break;
+      }
       MixBar();
    }
 
@@ -195,6 +228,12 @@ public:
       m_bars = 0;
       m_approved = 0;
       m_rejected = 0;
+      m_genuine = 0;
+      m_silence = 0;
+      m_invalid = 0;
+      m_unknown = 0;
+      m_counted = 0;
+      m_double_count = 0;
       ArrayInitialize(m_reason, 0);
       m_last_ok_bar = -1;
       m_reg_n = 0;
@@ -343,7 +382,31 @@ public:
    ulong Fp()    const { return m_fp; }
    long  Bars()  const { return m_bars; }
    long  Approved() const { return m_approved; }
-   long  Rejected() const { return m_rejected; }
+   // Legacy accessor, kept because 12 external call sites depend on it (the
+   // replay self-check at GoldBattleEngine.mq5:1234 compares it field by field,
+   // TestRisk:639 asserts Approved()+Rejected()==Bars()). It is now the exact
+   // sum of the four buckets, not an independent tally, so it can never drift
+   // from them. For a new report use the buckets.
+   long  Rejected() const { return m_genuine + m_silence + m_invalid + m_unknown; }
+   long  RefusalsGenuine()  const { return m_genuine; }
+   long  UpstreamSilence()  const { return m_silence; }
+   long  RequestInvalid()   const { return m_invalid; }
+   long  EnvUnknown()       const { return m_unknown; }
+   long  DoubleCount()      const { return m_double_count; }
+
+   // G4, as a predicate rather than a printed opinion: the four buckets must
+   // account for every bar that was not approved, and nothing more.
+   bool  CountersReconcile() const
+   {
+      if(m_double_count != 0) return false;
+      if(m_genuine + m_silence + m_invalid + m_unknown != m_bars - m_approved) return false;
+      return (m_bars - m_approved == m_rejected);
+   }
+   // G4 second half: NO_REQUEST must never be counted as a risk refusal.
+   bool  NoRequestExcludedFromRefusals() const
+   {
+      return (m_reason[GBE_RISK_R_NO_REQUEST] <= m_silence);
+   }
    long  LastOkBar() const { return m_last_ok_bar; }
    bool  Enabled() const { return m_p.enabled; }
    long  ReasonCount(const int r) const

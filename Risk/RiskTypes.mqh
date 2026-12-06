@@ -31,6 +31,83 @@
 #define GBE_RISK_LOGIC_VERSION   12
 #define GBE_RISK_MAX_EVIDENCE    8      // capacity, not a tunable
 #define GBE_RISK_MAX_REASONS    25     // number of ENUM_GBE_RISK_REASON values
+
+// F-01: what a refusal MEANS, as opposed to which guard produced it.
+//
+// The single rejection counter mixed four unrelated things, so a run reported
+// 31,658 "risk rejections" when Risk had refused nothing at all -- every one of
+// them was NO_REQUEST, i.e. no candidate ever reached the layer. A refusal
+// figure is only actionable if it says which of these it is.
+enum ENUM_GBE_RISK_BUCKET
+{
+   GBE_RB_GENUINE  = 0,   // Risk looked at a real candidate and said no
+   GBE_RB_SILENCE  = 1,   // nothing to judge: the layer was never asked
+   GBE_RB_INVALID  = 2,   // the request could not be evaluated at all
+   GBE_RB_UNKNOWN  = 3    // evaluation blocked by missing environment data
+};
+
+// Every value of ENUM_GBE_RISK_REASON maps to exactly one bucket. Anything
+// outside the table falls to SILENCE, which keeps the four buckets summing to
+// the reason table even if a code is added and this function is not updated.
+// GBE_RB_GENUINE deliberately lists the 13 codes the mission names; the four
+// omissions it does not mention (VOLUME_ABOVE_MAX, DUPLICATE_LEVEL,
+// EXPOSURE_OVER, MARGIN_OVER) are genuine refusals by the same reasoning and
+// are classified as such rather than being silently dropped.
+ENUM_GBE_RISK_BUCKET RiskBucketOf(const int r)
+{
+   switch(r)
+   {
+      // --- genuine: a candidate existed and a limit refused it
+      case GBE_RISK_R_VOLUME_BELOW_MIN:
+      case GBE_RISK_R_VOLUME_ABOVE_MAX:
+      case GBE_RISK_R_VOLUME_NOT_STEP:
+      case GBE_RISK_R_STOP_TOO_CLOSE:
+      case GBE_RISK_R_MIN_RR:
+      case GBE_RISK_R_COOLDOWN:
+      case GBE_RISK_R_DUPLICATE_LEVEL:
+      case GBE_RISK_R_RISK_OVER_BUDGET:
+      case GBE_RISK_R_EXPOSURE_OVER:
+      case GBE_RISK_R_MAX_POSITIONS:
+      case GBE_RISK_R_MARGIN_OVER:
+      case GBE_RISK_R_SPREAD_OVER:
+      case GBE_RISK_R_DAILY_LOSS_LIMIT:
+         return GBE_RB_GENUINE;
+
+      // --- silence: the layer was never given anything to decide
+      case GBE_RISK_R_OK:          // an approval is not a refusal
+      case GBE_RISK_R_NO_REQUEST:
+      case GBE_RISK_R_DISABLED:
+         return GBE_RB_SILENCE;
+
+      // --- invalid: the request itself is unusable
+      case GBE_RISK_R_BAD_PRICE:
+      case GBE_RISK_R_NOT_CONFIGURED:
+      case GBE_RISK_R_NO_STOP:
+      case GBE_RISK_R_BAD_SPEC:
+      case GBE_RISK_R_ACCOUNT_INVALID:
+         return GBE_RB_INVALID;
+
+      // --- unknown: fail-closed on data the layer could not obtain
+      case GBE_RISK_R_EXPOSURE_UNKNOWN:
+      case GBE_RISK_R_DAILY_LOSS_UNKNOWN:
+      case GBE_RISK_R_SPREAD_UNKNOWN:
+      case GBE_RISK_R_MARGIN_UNKNOWN:
+         return GBE_RB_UNKNOWN;
+   }
+   return GBE_RB_SILENCE;
+}
+
+string RiskBucketName(const ENUM_GBE_RISK_BUCKET b)
+{
+   switch(b)
+   {
+      case GBE_RB_GENUINE: return "refusals_genuine";
+      case GBE_RB_SILENCE: return "upstream_silence";
+      case GBE_RB_INVALID: return "request_invalid";
+      case GBE_RB_UNKNOWN: return "env_unknown";
+   }
+   return "unknown_bucket";
+}
 #define GBE_RISK_REG_CAP        16      // duplicate-level registry capacity (fixed)
 
 // Append-only: these numbers are printed in the log and in tests.
