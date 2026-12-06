@@ -33,7 +33,7 @@ bundled with another.
 |---|---|---|---|
 | CB-01 | `GoldBattleEngine.mq5` (`OnDeinit`), `Execution/TradeExecutor.mqh` (`BarAbs()`) | The restart floor is now persisted as the **absolute** bar (`m_bar_base + m_bars - 1`) instead of the session-local `Bars() - 1`, which resets to 0 every session and rewrote the floor to a bar range already used. | `Tests/TestRecon.mq5::TestRestartFloor` (`BarAbs() == 6`, `Bars()-1 == 0`) |
 | CB-02 | `Execution/RealGateway.mqh` | `retcode == 0` means *"no answer from the server"*, not *"the broker refused"*. Both failure paths (`OrderSend` false, and accepted-without-retcode) now report `UNKNOWN_OUTCOME`. An order that may exist is never recorded as rejected. | `TestRecon::TestNoRetcodeIsUnknown` (both arms) |
-| CB-05 | `Intelligence/BattleCommon.mqh` (`BattleAtrSet`), `Intelligence/BattleTracker.mqh` (overload), `GoldBattleEngine.mq5` (input, per-tf ATRs, `UpdateTfAtr`), `Core/ConfigFingerprint.mqh` | A level was normalised by the **M5** ATR regardless of its own timeframe, so a D1 level was judged against M5 volatility — both its threshold (`attack_k*ATR`) and its strength (`range/ATR`) were mis-scaled. Opt-in `InpAtrPerTimeframe` (default `false`) supplies the level's own ATR. Default path is byte-identical. | `Tests/TestPhase3.mq5::TestPerTimeframeStrength`; `Tests/TestFingerprint.mq5` variant 16 |
+| CB-05 | `Intelligence/BattleCommon.mqh` (`GBE_TfIndex`), `Intelligence/BattleTracker.mqh` (`Init(...,exact_tf_atr)`, `SetAtr`/`ClearAtr`), `GoldBattleEngine.mq5` (input, per-tf ATRs, `UpdateTfAtr`), `Core/ConfigFingerprint.mqh` | A level was normalised by the **M5** ATR regardless of its own timeframe, so a D1 level was judged against M5 volatility — both its threshold (`attack_k*ATR`) and its strength (`range/ATR`) were mis-scaled. Opt-in `InpAtrPerTimeframe` (default `false`) supplies the level's own ATR. Default path is byte-identical. | `Tests/TestPhase3.mq5::TestPerTimeframeStrength`; `Tests/TestFingerprint.mq5` variant 16 |
 | CB-08 | `Execution/ExecTypes.mqh` (`GBE_ExecStateFromRetcode`) | `retcode 0` mapped to `REJECTED`; it now maps to `UNKNOWN` so no caller can read a missing answer as a denial. | `TestRecon::TestRetcodeMapping` |
 | CB-09 | `Execution/ExecTypes.mqh`, `Execution/TradeExecutor.mqh` (`ExpireOld`), `GoldBattleEngine.mq5` (`ExecReasonName`) | A reservation that never had a ticket is `NEVER_SENT`, not `TIMEOUT`: nothing was cancelled and nothing times out at the broker. `GBE_EXEC_R_NEVER_SENT = 22`, table grew to 23. | `TestRecon::TestNeverSentIsNotTimeout` (vocabulary + regression only — see §4) |
 | CB-10 | `GoldBattleEngine.mq5` (safety banner) | The startup banner promised reasons the engine could never print (`DEMO_ACCOUNT_REQUIRED`, `ORDER_TICKET_MISSING`, …). It now lists the real `GBE_EXEC_R_*` names and the situation-token group separately. | Print-only; reviewed against `ExecReasonName` |
@@ -107,6 +107,12 @@ Recorded because two of them were reported before being disproved:
   The real defect was narrower (§CB-01) and is what was fixed. Withdrawn.
 - **Per-timeframe ATR "only re-weights events"** — false; it also changes
   detection thresholds. Corrected in the code comments and in the test.
+- **`BattleAtrSet *` as a function parameter** — a compile-breaker I introduced.
+  MQL5 does not accept a pointer to a struct; every pointer in this codebase is
+  to a *class* (`CMarketData *`). Replaced with tracker-owned members
+  (`SetAtr`/`ClearAtr` + an `Init(..., exact_tf_atr)` overload), so the
+  single-argument `Init` and the single-`OnBar` signature used by every existing
+  caller are unchanged. Caught by static review, **not** by a compiler.
 
 ## 6. BK-1 … BK-9: not found, work stopped
 

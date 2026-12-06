@@ -551,84 +551,96 @@ void TestIntegration()
 }
 
 // ---------------- CB-05: normalise a level by its OWN timeframe's ATR ----
-// The ATR is used for two things in the detectors: it is the threshold
-// (attack_k * ATR) and the divisor that turns a range into a strength. Passing
-// one M5 ATR to a D1 level therefore mis-scaled BOTH, so a D1 level was compared
-// against M5 volatility. These tests pin the corrected semantics, including the
-// part that is easy to get wrong: a higher-timeframe ATR can SUPPRESS an event,
-// it does not merely re-weight one that already fires.
+// The ATR is used TWICE by the detectors: it is the threshold (attack_k * ATR)
+// and the divisor that turns a range into a strength. Passing one M5 ATR to a D1
+// level therefore mis-scaled BOTH, so a D1 level was compared against M5
+// volatility. These tests pin the corrected semantics, including the part that
+// is easy to get wrong: a higher-timeframe ATR can SUPPRESS an event, so this is
+// a detection change and not a cosmetic re-weighting (hence the fingerprint).
 void TestPerTimeframeStrength()
 {
    Print("-- CB-05: per-timeframe ATR normalisation");
    BattleParams p = MkParams();          // attack_k = 0.5, break_closes = 2
    BattleLevel lv[1];
-   lv[0] = MkLevel(PERIOD_H1, GBE_LEVEL_RESISTANCE, 100.0);
-   // close 101.0 -> beyond = 1.0 ; range = 2.5 ; no defence (closes above)
-   MqlRates c = MkBar(T0, 99.5, 101.5, 99.0, 101.0);
+   lv[0] = MkLevel(PERIOD_H1, GBE_LEVEL_RESISTANCE, 100.0);   // beyond = 1.0
+   MqlRates c = MkBar(T0, 99.5, 101.5, 99.0, 101.0);          // range = 2.5
 
-   // --- index mapping must match the GBE_NTF order used by CLevelBook ---
-   CHECK(BattleAtrSet::Index(PERIOD_D1)  == 0);
-   CHECK(BattleAtrSet::Index(PERIOD_H4)  == 1);
-   CHECK(BattleAtrSet::Index(PERIOD_H1)  == 2);
-   CHECK(BattleAtrSet::Index(PERIOD_M15) == 3);
-   CHECK(BattleAtrSet::Index(PERIOD_M5)  == 4);
-   CHECK(BattleAtrSet::Index(PERIOD_CURRENT) == -1);
-   BattleAtrSet none; none.Reset();
-   CHECK(!none.enabled[2]);              // a reset table enables nothing
+   // --- index mapping must match the GBE_NTF order CLevelBook uses ---
+   CHECK(GBE_TfIndex(PERIOD_D1)  == 0);
+   CHECK(GBE_TfIndex(PERIOD_H4)  == 1);
+   CHECK(GBE_TfIndex(PERIOD_H1)  == 2);
+   CHECK(GBE_TfIndex(PERIOD_M15) == 3);
+   CHECK(GBE_TfIndex(PERIOD_M5)  == 4);
+   CHECK(GBE_TfIndex(PERIOD_CURRENT) == -1);
 
    // --- baseline: one ATR for every level (the v1.20 behaviour) ---
    CBattleTracker t; CEventIdGenerator ids; MarketEvent out[8];
-   CHECK(t.Init(p, 8));
+   CHECK(t.Init(p, 8));                       // single-arg = legacy mode
    CHECK(t.OnBar(c, 2.0, lv, 1, ids, out) == 1);
    CHECK(out[0].type == GBE_EVT_ATTACK);
-   CHECK_NEAR(out[0].strength, 1.25, 1e-12);        // range 2.5 / ATR 2.0
+   CHECK_NEAR(out[0].strength, 1.25, 1e-12);  // range 2.5 / ATR 2.0
 
-   // --- a LOWER H1 ATR: same bar still attacks, but is scored stronger ---
+   // --- per-tf mode with NO table filled: must equal the legacy result ---
    CBattleTracker u; CEventIdGenerator ids2; MarketEvent o2[8];
-   CHECK(u.Init(p, 8));
-   BattleAtrSet lo; lo.Reset(); lo.Set(2, 1.0);     // H1 ATR = 1.0
-   CHECK(lo.enabled[2]);
-   CHECK(u.OnBar(c, 2.0, &lo, lv, 1, ids2, o2) == 1);
-   CHECK(o2[0].type == GBE_EVT_ATTACK);
-   CHECK_NEAR(o2[0].strength, 2.5, 1e-12);          // range 2.5 / ATR 1.0
-   CHECK(o2[0].strength > out[0].strength);
+   CHECK(u.Init(p, 8, true));
+   CHECK(u.OnBar(c, 2.0, lv, 1, ids2, o2) == 1);
+   CHECK_NEAR(o2[0].strength, 1.25, 1e-12);   // nothing known -> M5 fallback
+
+   // --- a LOWER H1 ATR: same bar still attacks, scored stronger ---
+   CBattleTracker v; CEventIdGenerator ids3; MarketEvent o3[8];
+   CHECK(v.Init(p, 8, true));
+   v.SetAtr(2, 1.0);                          // slot 2 = H1
+   CHECK(v.AtrReady(2));
+   CHECK(v.OnBar(c, 2.0, lv, 1, ids3, o3) == 1);
+   CHECK(o3[0].type == GBE_EVT_ATTACK);
+   CHECK_NEAR(o3[0].strength, 2.5, 1e-12);    // range 2.5 / ATR 1.0
+   CHECK(o3[0].strength > out[0].strength);
 
    // --- a HIGHER H1 ATR: the threshold rises and the attack is SUPPRESSED ---
-   // (beyond 1.0 < attack_k * 5.0 = 2.5). This is the behaviour the single-ATR
-   // path got wrong for D1/H4 levels, and it is a detection change, not a
-   // cosmetic re-weighting: it is why the flag changes the config fingerprint.
-   CBattleTracker v; CEventIdGenerator ids3; MarketEvent o3[8];
-   CHECK(v.Init(p, 8));
-   BattleAtrSet hi; hi.Reset(); hi.Set(2, 5.0);
-   CHECK(v.OnBar(c, 2.0, &hi, lv, 1, ids3, o3) == 0);   // no event at all
-
-   // --- an all-disabled table is byte-identical to the legacy call ---
+   // (beyond 1.0 < attack_k * 5.0 = 2.5). The single-ATR path got exactly this
+   // wrong for D1/H4 levels.
    CBattleTracker w; CEventIdGenerator ids4; MarketEvent o4[8];
-   CHECK(w.Init(p, 8));
-   CHECK(w.OnBar(c, 2.0, &none, lv, 1, ids4, o4) == 1);
-   CHECK_NEAR(o4[0].strength, 1.25, 1e-12);
+   CHECK(w.Init(p, 8, true));
+   w.SetAtr(2, 5.0);
+   CHECK(w.OnBar(c, 2.0, lv, 1, ids4, o4) == 0);   // no event at all
 
-   // --- the NULL overload is the legacy call ---
+   // --- the SAME table is ignored in legacy mode: mode, not data, decides ---
    CBattleTracker y; CEventIdGenerator ids5; MarketEvent o5[8];
-   CHECK(y.Init(p, 8));
-   CHECK(y.OnBar(c, 2.0, NULL, lv, 1, ids5, o5) == 1);
+   CHECK(y.Init(p, 8));                       // legacy mode
+   y.SetAtr(2, 5.0);                          // must have no effect
+   CHECK(y.OnBar(c, 2.0, lv, 1, ids5, o5) == 1);
    CHECK_NEAR(o5[0].strength, 1.25, 1e-12);
 
-   // --- an M5 level takes slot 4, so the H1 entry must not leak onto it ---
+   // --- an M5 level reads slot 4, so the H1 entry cannot leak onto it ---
    CBattleTracker z; CEventIdGenerator ids6; MarketEvent o6[8];
-   CHECK(z.Init(p, 8));
+   CHECK(z.Init(p, 8, true));
+   z.SetAtr(2, 1.0);                          // H1 only
    BattleLevel m5lv[1];
    m5lv[0] = MkLevel(PERIOD_M5, GBE_LEVEL_RESISTANCE, 100.0);
-   CHECK(z.OnBar(c, 2.0, &lo, m5lv, 1, ids6, o6) == 1);
-   CHECK_NEAR(o6[0].strength, 1.25, 1e-12);         // M5 slot disabled -> fallback
+   CHECK(z.OnBar(c, 2.0, m5lv, 1, ids6, o6) == 1);
+   CHECK_NEAR(o6[0].strength, 1.25, 1e-12);   // slot 4 unset -> M5 fallback
 
-   // --- a table that disables the entry must never divide by zero ---
+   // --- zero and negative never become authoritative (no divide by zero) ---
    CBattleTracker q; CEventIdGenerator ids7; MarketEvent o7[8];
-   CHECK(q.Init(p, 8));
-   BattleAtrSet zero; zero.Reset(); zero.Set(2, 0.0);
-   CHECK(!zero.enabled[2]);                         // 0 never becomes authoritative
-   CHECK(q.OnBar(c, 2.0, &zero, lv, 1, ids7, o7) == 1);
+   CHECK(q.Init(p, 8, true));
+   q.SetAtr(2, 0.0);
+   CHECK(!q.AtrReady(2));
+   q.SetAtr(2, -1.0);
+   CHECK(!q.AtrReady(2));
+   q.SetAtr(-1, 1.0);                         // out of range: ignored, no crash
+   q.SetAtr(GBE_NTF, 1.0);
+   CHECK(q.OnBar(c, 2.0, lv, 1, ids7, o7) == 1);
    CHECK_NEAR(o7[0].strength, 1.25, 1e-12);
+
+   // --- ClearAtr() drops the table; mode survives Reset() ---
+   CBattleTracker r2; CEventIdGenerator ids8; MarketEvent o8[8];
+   CHECK(r2.Init(p, 8, true));
+   r2.SetAtr(2, 1.0);
+   r2.ClearAtr();
+   CHECK(!r2.AtrReady(2));
+   r2.Reset();
+   CHECK(r2.OnBar(c, 2.0, lv, 1, ids8, o8) == 1);
+   CHECK_NEAR(o8[0].strength, 1.25, 1e-12);   // still exact mode, but table empty
 }
 
 void OnStart()

@@ -8,41 +8,24 @@
 #define GBE_LEVEL_SUPPORT    -1       // أدنى النافذة
 #define GBE_EPS               1e-9
 
-// Per-timeframe ATR table handed to CBattleTracker::OnBar.
-// strength is defined as "bar range / ATR of the timeframe the level belongs to".
-// Passing a single M5 ATR for a D1 level inflated that level's strength by the
-// M5/D1 volatility ratio, so cross-timeframe contributions were not comparable
-// (audit CB-05). When a slot is not enabled (value <= 0) the tracker falls back
-// to the single M5 ATR it is also given, which keeps every existing single-ATR
-// caller byte-identical.
-struct BattleAtrSet
+// CB-05: index of a timeframe in GBE_NTF order (D1..M5), -1 when it is not one
+// of the five. Used to look up a level's own ATR.
+//
+// Deliberately NOT a struct: CBattleTracker owns the table as members
+// (SetAtr/ClearAtr), because MQL5 cannot pass a pointer to a struct and this is
+// shared by several call sites.
+int GBE_TfIndex(const ENUM_TIMEFRAMES tf)
 {
-   double atr[GBE_NTF];     // 0=D1 1=H4 2=H1 3=M15 4=M5 ; <=0 = unknown, use fallback
-   bool   enabled[GBE_NTF]; // true = atr[k] is authoritative for that timeframe
-
-   void Reset()
+   switch(tf)
    {
-      for(int k = 0; k < GBE_NTF; k++) { atr[k] = 0.0; enabled[k] = false; }
+      case PERIOD_D1:  return 0;
+      case PERIOD_H4:  return 1;
+      case PERIOD_H1:  return 2;
+      case PERIOD_M15: return 3;
+      case PERIOD_M5:  return 4;
+      default:         return -1;
    }
-   void Set(const int k, const double v)
-   {
-      if(k < 0 || k >= GBE_NTF) return;
-      atr[k] = v; enabled[k] = (v > 0.0);
-   }
-   // Timeframe index in GBE_NTF order (D1..M5), -1 when not one of the five.
-   static int Index(const ENUM_TIMEFRAMES tf)
-   {
-      switch(tf)
-      {
-         case PERIOD_D1:  return 0;
-         case PERIOD_H4:  return 1;
-         case PERIOD_H1:  return 2;
-         case PERIOD_M15: return 3;
-         case PERIOD_M5:  return 4;
-         default:         return -1;
-      }
-   }
-};
+}
 
 struct BattleLevel
 {

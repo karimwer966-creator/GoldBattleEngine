@@ -55,6 +55,9 @@ private:
    long             m_evicted;
    long             m_expired;
    long             m_overflow;
+   bool             m_exact_tf_atr;   // CB-05: normalise each level by its OWN timeframe's ATR
+   double           m_atr_tf[GBE_NTF]; // CB-05: ATR per timeframe, pushed by the caller
+   bool             m_atr_on[GBE_NTF]; // CB-05: true when m_atr_tf[k] is usable
 
    int Find(const BattleLevel &lv) const
    {
@@ -115,7 +118,22 @@ private:
    }
 
 public:
-   CBattleTracker() : m_cap(0), m_next(1), m_evicted(0), m_expired(0), m_overflow(0) { m_p.Reset(); }
+   CBattleTracker() : m_cap(0), m_next(1), m_evicted(0), m_expired(0), m_overflow(0), m_exact_tf_atr(false)
+   { m_p.Reset(); ClearAtr(); }
+
+   // CB-05: exact_tf_atr=false is the v1.20 behaviour (one M5 ATR for every
+   // level). The single-argument overload below keeps every existing caller
+   // byte-identical and leaves the flag at its default.
+   bool Init(const BattleParams &p, const int capacity, const bool exact_tf_atr)
+   {
+      const bool ok = Init(p, capacity);
+      // Configuration follows a SUCCESSFUL init only: a rejected configuration
+      // must not leave a half-configured tracker behind, and a re-init must not
+      // inherit ATRs from the previous one.
+      m_exact_tf_atr = ok ? exact_tf_atr : false;
+      ClearAtr();
+      return ok;
+   }
 
    bool Init(const BattleParams &p, const int capacity)
    {
@@ -132,6 +150,7 @@ public:
    {
       for(int i = 0; i < m_cap; i++) m_b[i].Reset();
       m_next = 1; m_evicted = 0; m_expired = 0; m_overflow = 0;
+      // m_exact_tf_atr is configuration, not state: Reset() must not undo Init().
    }
 
    int  Capacity() const { return m_cap; }
@@ -157,15 +176,14 @@ public:
    // شمعة M5 مغلقة. levels مرتّبة من الأكبر للأصغر. يعيد عدد الأحداث في out.
    // لا تخصيص ذاكرة هنا: كل المصفوفات ثابتة السعة.
    // سعة out القصوى المطلوبة: 3 أحداث لكل مستوى (Attack/Defense + EVICTED + Break/Rejection) + السعة (EXPIRED).
-   int OnBar(const MqlRates &c, const double atr, const BattleLevel &lv[], const int nlv,
-             CEventIdGenerator &ids, MarketEvent &out[])
-   {
-      return OnBar(c, atr, NULL, lv, nlv, ids, out);
-   }
-
-   // Timeframe-aware overload. atrs supplies the ATR of the timeframe a level
-   // belongs to; pass NULL (or an all-disabled set) to keep the single-ATR
-   // behaviour of the previous overload exactly (audit CB-05).
+   // Timeframe-aware overload. When Init(..., exact_tf_atr=true) was used, each
+   // level is normalised by the ATR of ITS OWN timeframe; otherwise every level
+   // uses the single M5 ATR, exactly as in v1.20.
+   //
+   // The table is a MEMBER filled by SetAtr(k, v), never a pointer argument:
+   // MQL5 does not accept a pointer to a struct, and this class is the owner of
+   // the data anyway (the EA pushes its per-timeframe ATRs in, the same way it
+   // already pushes g_levels).
    //
    // The detectors use the ATR TWICE: as the threshold (attack_k * ATR) and as
    // the divisor that turns a range into a strength. Substituting a level's own
@@ -175,12 +193,19 @@ public:
    // level must be judged against D1 volatility, not M5), and it is also why
    // enabling it must change the config fingerprint.
    //
-   // The coarse gate below still requires a usable M5 ATR, so a completely dead
-   // feed produces nothing either way; per-level, a level whose own ATR is
-   // unknown (slot disabled) falls back to the M5 ATR rather than dividing by
-   // zero or inventing a value.
-   int OnBar(const MqlRates &c, const double atr, const BattleAtrSet *atrs,
-             const BattleLevel &lv[], const int nlv,
+   // A coarse gate still requires a usable M5 ATR, so a completely dead feed
+   // produces nothing either way; per level, a timeframe whose ATR is unknown or
+   // not ready falls back to the M5 ATR rather than dividing by zero.
+   void SetAtr(const int k, const double v)
+   {
+      if(k < 0 || k >= GBE_NTF) return;
+      m_atr_tf[k]   = v;
+      m_atr_on[k]   = (v > 0.0);
+   }
+   void ClearAtr() { for(int k = 0; k < GBE_NTF; k++) { m_atr_tf[k] = 0.0; m_atr_on[k] = false; } }
+   bool AtrReady(const int k) const { return k >= 0 && k < GBE_NTF && m_atr_on[k]; }
+
+   int OnBar(const MqlRates &c, const double atr, const BattleLevel &lv[], const int nlv,
              CEventIdGenerator &ids, MarketEvent &out[])
    {
       int n = 0;
@@ -192,9 +217,10 @@ public:
          double st = 0.0;
          ENUM_GBE_SIDE sd = GBE_SIDE_NONE;
          int bi = Find(lv[i]);
-         // Normalise this level by its OWN timeframe's ATR when one was supplied.
-         const int lvi = BattleAtrSet::Index(lv[i].tf);
-         const double atr_lv = (atrs != NULL && lvi >= 0 && atrs.enabled[lvi]) ? atrs.atr[lvi] : atr;
+         // Normalise this level by its OWN timeframe's ATR when the tracker was
+         // told to (and that timeframe's ATR is known); otherwise use the M5 ATR.
+         const int lvi = m_exact_tf_atr ? GBE_TfIndex(lv[i].tf) : -1;
+         const double atr_lv = (lvi >= 0 && m_atr_on[lvi]) ? m_atr_tf[lvi] : atr;
          const bool beyond = (lv[i].kind > 0) ? (c.close > lv[i].price) : (c.close < lv[i].price);
          const bool continuation = (bi >= 0 && m_b[bi].broken && beyond);   // بعد الكسر: ليس Attack جديداً
 

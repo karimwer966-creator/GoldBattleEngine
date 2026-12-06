@@ -155,7 +155,6 @@ CEventStore               g_store;       // السجل التاريخي (Hybrid)
 CEventIdGenerator         g_ids;
 CIncrementalATR           g_atr;
 CIncrementalATR           g_atr_tf[GBE_NTF];   // CB-05: one ATR per timeframe (D1..M5), only when InpAtrPerTimeframe
-BattleAtrSet              g_atrs;             // CB-05: per-timeframe ATR table handed to the tracker
 datetime                  g_atr_last[GBE_NTF]; // CB-05: last bar consumed per timeframe
 CMarketStateMachine       g_sm;
 CLevelBook                g_book;
@@ -478,12 +477,11 @@ int Detect(const MqlRates &r, CEventIdGenerator &ids)
    const int nl = g_book.Collect(g_levels);
    if(InpAtrPerTimeframe)
    {
-      // Refresh the table from the per-timeframe ATRs. A timeframe whose ATR is
-      // not ready yet stays disabled, so the tracker falls back to the M5 ATR
-      // for it rather than inventing a value.
+      // Refresh the tracker's table from the per-timeframe ATRs. A timeframe
+      // whose ATR is not ready yet is left unset, so the tracker falls back to
+      // the M5 ATR for its levels rather than inventing a value.
       for(int k = 0; k < GBE_NTF; k++)
-         g_atrs.Set(k, g_atr_tf[k].IsReady() ? g_atr_tf[k].Value() : 0.0);
-      return g_battles.OnBar(r, g_atr.Value(), &g_atrs, g_levels, nl, ids, g_out);
+         g_battles.SetAtr(k, g_atr_tf[k].IsReady() ? g_atr_tf[k].Value() : 0.0);
    }
    return g_battles.OnBar(r, g_atr.Value(), g_levels, nl, ids, g_out);
 }
@@ -1368,7 +1366,6 @@ int OnInit()
    if(!g_events.Init(512))                            return INIT_FAILED;
    if(!g_data.Init(_Symbol, InpM5Bars, InpHtfBars))   return INIT_FAILED;
    if(!g_atr.Init(InpAtrPeriod))                      return INIT_PARAMETERS_INCORRECT;
-   g_atrs.Reset();
    if(InpAtrPerTimeframe)
    {
       for(int k = 0; k < GBE_NTF; k++)
@@ -1399,7 +1396,7 @@ int OnInit()
          Print("GoldBattleEngine: نوافذ المستويات غير صالحة (فعّل إطاراً واحداً على الأقل بقيمة > 0)");
          return INIT_PARAMETERS_INCORRECT;
       }
-      if(!g_battles.Init(p, InpMaxBattles)) return INIT_PARAMETERS_INCORRECT;
+      if(!g_battles.Init(p, InpMaxBattles, InpAtrPerTimeframe)) return INIT_PARAMETERS_INCORRECT;
       if(InpAtrPerTimeframe && InpWinM5 == 0 && InpWinD1 == 0 && InpWinH4 == 0 &&
          InpWinH1 == 0 && InpWinM15 == 0)
       {
