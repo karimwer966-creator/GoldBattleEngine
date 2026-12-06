@@ -370,8 +370,12 @@ public:
          ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;
          ack.code   = (int)res.retcode;
          ack.ticket = res.order;
+         // retcode 0 = the server gave no answer at all. That is an UNKNOWN
+         // outcome, never a refusal: the order may exist. Never retried.
+         // (audit CB-02; symmetric with the accepted-but-ticketless case below)
+         if(res.retcode == 0) ack.reason = GBE_EXEC_R_UNKNOWN_OUTCOME;
          Note(StringFormat("OrderSend failed (retcode=%u comment=%s)", res.retcode, res.comment),
-              GBE_EXEC_R_GATEWAY_REFUSED);
+              ack.reason);
          return false;
       }
 
@@ -383,9 +387,13 @@ public:
                 res.retcode == TRADE_RETCODE_DONE_PARTIAL);
       if(!ack.ok)
       {
-         ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;
+         // Same rule as the OrderSend-failure path above: retcode 0 is the
+         // absence of an answer, not a refusal. It is only reachable here if the
+         // platform reported success without a retcode, and it must not turn
+         // into a "the broker said no" record (audit CB-02).
+         ack.reason = (res.retcode == 0) ? GBE_EXEC_R_UNKNOWN_OUTCOME : GBE_EXEC_R_GATEWAY_REFUSED;
          Note(StringFormat("server refused the order (retcode=%u comment=%s)", res.retcode, res.comment),
-              GBE_EXEC_R_GATEWAY_REFUSED);
+              ack.reason);
          return false;
       }
 

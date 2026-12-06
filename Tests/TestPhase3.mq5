@@ -550,6 +550,203 @@ void TestIntegration()
    CHECK_NEAR(out[0].price, 12.0, 1e-12);
 }
 
+// ---------------- CB-05: normalise a level by its OWN timeframe's ATR ----
+// The ATR is used TWICE by the detectors: it is the threshold (attack_k * ATR)
+// and the divisor that turns a range into a strength. Passing one M5 ATR to a D1
+// level therefore mis-scaled BOTH, so a D1 level was compared against M5
+// volatility. These tests pin the corrected semantics, including the part that
+// is easy to get wrong: a higher-timeframe ATR can SUPPRESS an event, so this is
+// a detection change and not a cosmetic re-weighting (hence the fingerprint).
+void TestPerTimeframeStrength()
+{
+   Print("-- CB-05: per-timeframe ATR normalisation");
+   BattleParams p = MkParams();          // attack_k = 0.5, break_closes = 2
+   BattleLevel lv[1];
+   lv[0] = MkLevel(PERIOD_H1, GBE_LEVEL_RESISTANCE, 100.0);   // beyond = 1.0
+   MqlRates c = MkBar(T0, 99.5, 101.5, 99.0, 101.0);          // range = 2.5
+
+   // --- index mapping must match the GBE_NTF order CLevelBook uses ---
+   CHECK(GBE_TfIndex(PERIOD_D1)  == 0);
+   CHECK(GBE_TfIndex(PERIOD_H4)  == 1);
+   CHECK(GBE_TfIndex(PERIOD_H1)  == 2);
+   CHECK(GBE_TfIndex(PERIOD_M15) == 3);
+   CHECK(GBE_TfIndex(PERIOD_M5)  == 4);
+   CHECK(GBE_TfIndex(PERIOD_CURRENT) == -1);
+
+   // --- baseline: one ATR for every level (the v1.20 behaviour) ---
+   CBattleTracker t; CEventIdGenerator ids; MarketEvent out[8];
+   CHECK(t.Init(p, 8));                       // single-arg = legacy mode
+   CHECK(t.OnBar(c, 2.0, lv, 1, ids, out) == 1);
+   CHECK(out[0].type == GBE_EVT_ATTACK);
+   CHECK_NEAR(out[0].strength, 1.25, 1e-12);  // range 2.5 / ATR 2.0
+
+   // --- per-tf mode with NO table filled: must equal the legacy result ---
+   CBattleTracker u; CEventIdGenerator ids2; MarketEvent o2[8];
+   CHECK(u.Init(p, 8, true));
+   CHECK(u.OnBar(c, 2.0, lv, 1, ids2, o2) == 1);
+   CHECK_NEAR(o2[0].strength, 1.25, 1e-12);   // nothing known -> M5 fallback
+
+   // --- a LOWER H1 ATR: same bar still attacks, scored stronger ---
+   CBattleTracker v; CEventIdGenerator ids3; MarketEvent o3[8];
+   CHECK(v.Init(p, 8, true));
+   v.SetAtr(2, 1.0);                          // slot 2 = H1
+   CHECK(v.AtrReady(2));
+   CHECK(v.OnBar(c, 2.0, lv, 1, ids3, o3) == 1);
+   CHECK(o3[0].type == GBE_EVT_ATTACK);
+   CHECK_NEAR(o3[0].strength, 2.5, 1e-12);    // range 2.5 / ATR 1.0
+   CHECK(o3[0].strength > out[0].strength);
+
+   // --- a HIGHER H1 ATR: the threshold rises and the attack is SUPPRESSED ---
+   // (beyond 1.0 < attack_k * 5.0 = 2.5). The single-ATR path got exactly this
+   // wrong for D1/H4 levels.
+   CBattleTracker w; CEventIdGenerator ids4; MarketEvent o4[8];
+   CHECK(w.Init(p, 8, true));
+   w.SetAtr(2, 5.0);
+   CHECK(w.OnBar(c, 2.0, lv, 1, ids4, o4) == 0);   // no event at all
+
+   // --- the SAME table is ignored in legacy mode: mode, not data, decides ---
+   CBattleTracker y; CEventIdGenerator ids5; MarketEvent o5[8];
+   CHECK(y.Init(p, 8));                       // legacy mode
+   y.SetAtr(2, 5.0);                          // must have no effect
+   CHECK(y.OnBar(c, 2.0, lv, 1, ids5, o5) == 1);
+   CHECK_NEAR(o5[0].strength, 1.25, 1e-12);
+
+   // --- an M5 level reads slot 4, so the H1 entry cannot leak onto it ---
+   CBattleTracker z; CEventIdGenerator ids6; MarketEvent o6[8];
+   CHECK(z.Init(p, 8, true));
+   z.SetAtr(2, 1.0);                          // H1 only
+   BattleLevel m5lv[1];
+   m5lv[0] = MkLevel(PERIOD_M5, GBE_LEVEL_RESISTANCE, 100.0);
+   CHECK(z.OnBar(c, 2.0, m5lv, 1, ids6, o6) == 1);
+   CHECK_NEAR(o6[0].strength, 1.25, 1e-12);   // slot 4 unset -> M5 fallback
+
+   // --- zero and negative never become authoritative (no divide by zero) ---
+   CBattleTracker q; CEventIdGenerator ids7; MarketEvent o7[8];
+   CHECK(q.Init(p, 8, true));
+   q.SetAtr(2, 0.0);
+   CHECK(!q.AtrReady(2));
+   q.SetAtr(2, -1.0);
+   CHECK(!q.AtrReady(2));
+   q.SetAtr(-1, 1.0);                         // out of range: ignored, no crash
+   q.SetAtr(GBE_NTF, 1.0);
+   CHECK(q.OnBar(c, 2.0, lv, 1, ids7, o7) == 1);
+   CHECK_NEAR(o7[0].strength, 1.25, 1e-12);
+
+   // --- ClearAtr() drops the table; mode survives Reset() ---
+   CBattleTracker r2; CEventIdGenerator ids8; MarketEvent o8[8];
+   CHECK(r2.Init(p, 8, true));
+   r2.SetAtr(2, 1.0);
+   r2.ClearAtr();
+   CHECK(!r2.AtrReady(2));
+   r2.Reset();
+   CHECK(r2.OnBar(c, 2.0, lv, 1, ids8, o8) == 1);
+   CHECK_NEAR(o8[0].strength, 1.25, 1e-12);   // still exact mode, but table empty
+}
+
+// ---------------- CB-05: closed-row selection for the per-tf ATR ----------------
+// This exercises the SAME function the EA calls (GBE_SelectClosedRows), so a
+// regression here is a regression in production code, not in a replica.
+//
+// The frame is newest-first and is loaded at the LATEST time, so during warm-up
+// the newest rows are in the future of the M5 bar T being replayed. Feeding one
+// of those into an ATR is look-ahead. That is exactly what the first version of
+// this loop did (docs/STATUS_PER_TF_ATR_AND_EXEC.md).
+void TestClosedRowSelection()
+{
+   Print("-- CB-05: closed-row selection never crosses T");
+
+   const datetime H1 = 3600;
+   const datetime LAST = 0;
+
+   // Frame: index 0 = 10:00 (forming at T), then 09:00, 08:00, 07:00.
+   datetime times[5];
+   times[0] = D'2025.01.06 10:00';
+   times[1] = D'2025.01.06 09:00';
+   times[2] = D'2025.01.06 08:00';
+   times[3] = D'2025.01.06 07:00';
+   times[4] = D'2025.01.06 06:00';
+
+   int first = -1, count = 0;
+
+   // T = 10:30: the 10:00 bar is still forming. Everything from 09:00 down is
+   // closed, so the run starts at index 1 and covers the rest of the frame.
+   // The forming bar must NOT be in it.
+   CHECK(GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 10:30', LAST, first, count));
+   CHECK(first == 1);
+   CHECK(count == 4);                        // 09:00, 08:00, 07:00, 06:00
+   CHECK(first + count - 1 == 4);
+   CHECK(times[first] != D'2025.01.06 10:00');   // the forming bar is excluded
+
+   // T = 11:00: 10:00 has closed, so it joins the run -> all 5 rows from index 0.
+   CHECK(GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 11:00', LAST, first, count));
+   CHECK(first == 0);
+   CHECK(count == 5);
+
+   // Watermark at 09:00: only the 10:00 bar is new (index 0), everything older
+   // is already consumed.
+   CHECK(GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 11:00', times[1], first, count));
+   CHECK(first == 0);
+   CHECK(count == 1);
+
+   // Watermark already at the newest closed bar: nothing to do.
+   CHECK(!GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 11:00', times[0], first, count));
+   CHECK(count == 0);
+
+   // T = 10:00 exactly: the 10:00 row is still forming, every older row closed.
+   CHECK(GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 10:00', LAST, first, count));
+   CHECK(first == 1);
+   CHECK(count == 4);                        // never index 0 (the forming row)
+
+   // Nothing closed at all: T before the oldest row. Clean "nothing", no crash.
+   CHECK(!GBE_SelectClosedRows(times, 5, H1, D'2025.01.06 05:00', LAST, first, count));
+   CHECK(count == 0);
+
+   // Unusable input: no rows at all must be a clean "nothing", not a crash.
+   CHECK(!GBE_SelectClosedRows(times, 0, H1, D'2025.01.06 12:00', LAST, first, count));
+   CHECK(count == 0);
+
+   // ---- ground truth over a long warm-up walk, all five timeframes ----
+   // Reference: every row that is closed at T and newer than the watermark,
+   // applied oldest-first. Compared against what the selector returns.
+   ENUM_TIMEFRAMES tfs[5];   // not const: MQL5 cannot assign into a const array
+   tfs[0] = PERIOD_D1; tfs[1] = PERIOD_H4; tfs[2] = PERIOD_H1;
+   tfs[3] = PERIOD_M15; tfs[4] = PERIOD_M5;
+   const datetime base = D'2025.01.01 00:00';
+   const int ROWS = 40;
+   int mismatches = 0;
+
+   for(int k = 0; k < 5; k++)
+   {
+      const datetime step = (datetime)PeriodSeconds(tfs[k]);
+      datetime frame[ROWS];
+      for(int i = 0; i < ROWS; i++) frame[i] = base + (datetime)((ROWS - 1 - i) * step);  // newest first
+      const datetime now = base + (datetime)((ROWS - 1) * step);
+
+      datetime watermark = 0;
+      for(int m = 0; m < 600; m++)
+      {
+         const datetime T = base + (datetime)(m * 300);      // walk M5 closes
+         int f2 = -1, c2 = 0;
+         const bool hit = GBE_SelectClosedRows(frame, ROWS, step, T, watermark, f2, c2);
+
+         // ground truth: oldest-first list of qualifying rows
+         int want = 0;
+         for(int i = ROWS - 1; i >= 0; i--)
+            if(frame[i] + step <= T && frame[i] > watermark) want++;
+
+         if(hit != (want > 0) || (hit && c2 != want)) mismatches++;
+         if(hit)
+         {
+            // contiguity + ordering: the run must be exactly the newest `c2`
+            if(f2 + c2 - 1 >= ROWS) mismatches++;
+            if(frame[f2 + c2 - 1] + step > T) mismatches++;   // no future row applied
+            watermark = frame[f2];                            // newest of the run
+         }
+      }
+   }
+   CHECK(mismatches == 0);
+}
+
 void OnStart()
 {
    g_tests_run = 0; g_tests_failed = 0;
@@ -566,5 +763,7 @@ void OnStart()
    TestTrackerTopDownOrder();
    TestTrackerEndInvariant();
    TestIntegration();
+   TestPerTimeframeStrength();   // CB-05
+   TestClosedRowSelection();     // CB-05 look-ahead guard
    GBE_Summary();
 }

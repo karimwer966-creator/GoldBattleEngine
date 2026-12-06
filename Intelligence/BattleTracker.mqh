@@ -55,6 +55,9 @@ private:
    long             m_evicted;
    long             m_expired;
    long             m_overflow;
+   bool             m_exact_tf_atr;   // CB-05: normalise each level by its OWN timeframe's ATR
+   double           m_atr_tf[GBE_NTF]; // CB-05: ATR per timeframe, pushed by the caller
+   bool             m_atr_on[GBE_NTF]; // CB-05: true when m_atr_tf[k] is usable
 
    int Find(const BattleLevel &lv) const
    {
@@ -115,7 +118,8 @@ private:
    }
 
 public:
-   CBattleTracker() : m_cap(0), m_next(1), m_evicted(0), m_expired(0), m_overflow(0) { m_p.Reset(); }
+   CBattleTracker() : m_cap(0), m_next(1), m_evicted(0), m_expired(0), m_overflow(0), m_exact_tf_atr(false)
+   { m_p.Reset(); ClearAtr(); }
 
    bool Init(const BattleParams &p, const int capacity)
    {
@@ -128,10 +132,31 @@ public:
       return true;
    }
 
+   // CB-05: exact_tf_atr=false is the v1.20 behaviour (one M5 ATR for every
+   // level). The two-argument overload above keeps every existing caller
+   // byte-identical and leaves the flag at its default.
+   //
+   // Declared AFTER the overload it calls on purpose: the body below resolves
+   // Init(p, capacity), so that overload must already be declared when this one
+   // is parsed. (This codebase already relies on forward member use elsewhere,
+   // e.g. CControlAnalyzer::Init -> Reset, but not on forward overload
+   // resolution, which is a different question.)
+   bool Init(const BattleParams &p, const int capacity, const bool exact_tf_atr)
+   {
+      const bool ok = Init(p, capacity);
+      // Configuration follows a SUCCESSFUL init only: a rejected configuration
+      // must not leave a half-configured tracker behind, and a re-init must not
+      // inherit ATRs from the previous one.
+      m_exact_tf_atr = ok ? exact_tf_atr : false;
+      ClearAtr();
+      return ok;
+   }
+
    void Reset()
    {
       for(int i = 0; i < m_cap; i++) m_b[i].Reset();
       m_next = 1; m_evicted = 0; m_expired = 0; m_overflow = 0;
+      // m_exact_tf_atr is configuration, not state: Reset() must not undo Init().
    }
 
    int  Capacity() const { return m_cap; }
@@ -157,6 +182,35 @@ public:
    // شمعة M5 مغلقة. levels مرتّبة من الأكبر للأصغر. يعيد عدد الأحداث في out.
    // لا تخصيص ذاكرة هنا: كل المصفوفات ثابتة السعة.
    // سعة out القصوى المطلوبة: 3 أحداث لكل مستوى (Attack/Defense + EVICTED + Break/Rejection) + السعة (EXPIRED).
+   // Timeframe-aware overload. When Init(..., exact_tf_atr=true) was used, each
+   // level is normalised by the ATR of ITS OWN timeframe; otherwise every level
+   // uses the single M5 ATR, exactly as in v1.20.
+   //
+   // The table is a MEMBER filled by SetAtr(k, v), never a pointer argument:
+   // MQL5 does not accept a pointer to a struct, and this class is the owner of
+   // the data anyway (the EA pushes its per-timeframe ATRs in, the same way it
+   // already pushes g_levels).
+   //
+   // The detectors use the ATR TWICE: as the threshold (attack_k * ATR) and as
+   // the divisor that turns a range into a strength. Substituting a level's own
+   // ATR therefore changes WHICH events fire, not only how they are scored: a
+   // higher-timeframe ATR raises that level's threshold and can suppress an
+   // event, a lower one can create one. That is the intended correction (a D1
+   // level must be judged against D1 volatility, not M5), and it is also why
+   // enabling it must change the config fingerprint.
+   //
+   // A coarse gate still requires a usable M5 ATR, so a completely dead feed
+   // produces nothing either way; per level, a timeframe whose ATR is unknown or
+   // not ready falls back to the M5 ATR rather than dividing by zero.
+   void SetAtr(const int k, const double v)
+   {
+      if(k < 0 || k >= GBE_NTF) return;
+      m_atr_tf[k]   = v;
+      m_atr_on[k]   = (v > 0.0);
+   }
+   void ClearAtr() { for(int k = 0; k < GBE_NTF; k++) { m_atr_tf[k] = 0.0; m_atr_on[k] = false; } }
+   bool AtrReady(const int k) const { return k >= 0 && k < GBE_NTF && m_atr_on[k]; }
+
    int OnBar(const MqlRates &c, const double atr, const BattleLevel &lv[], const int nlv,
              CEventIdGenerator &ids, MarketEvent &out[])
    {
@@ -169,10 +223,14 @@ public:
          double st = 0.0;
          ENUM_GBE_SIDE sd = GBE_SIDE_NONE;
          int bi = Find(lv[i]);
+         // Normalise this level by its OWN timeframe's ATR when the tracker was
+         // told to (and that timeframe's ATR is known); otherwise use the M5 ATR.
+         const int lvi = m_exact_tf_atr ? GBE_TfIndex(lv[i].tf) : -1;
+         const double atr_lv = (lvi >= 0 && m_atr_on[lvi]) ? m_atr_tf[lvi] : atr;
          const bool beyond = (lv[i].kind > 0) ? (c.close > lv[i].price) : (c.close < lv[i].price);
          const bool continuation = (bi >= 0 && m_b[bi].broken && beyond);   // بعد الكسر: ليس Attack جديداً
 
-         if(!continuation && m_att.Detect(c, atr, lv[i], st, sd))
+         if(!continuation && m_att.Detect(c, atr_lv, lv[i], st, sd))
          {
             if(bi < 0) bi = Acquire(lv[i], c, out, n, ids);
             m_b[bi].attacks++;
@@ -180,7 +238,7 @@ public:
             m_b[bi].last_time = c.time;
             Emit(out, n, ids, c, lv[i], GBE_EVT_ATTACK, sd, st);
          }
-         else if(m_def.Detect(c, atr, lv[i], st, sd))
+         else if(m_def.Detect(c, atr_lv, lv[i], st, sd))
          {
             if(bi < 0) bi = Acquire(lv[i], c, out, n, ids);
             m_b[bi].defenses++;
@@ -206,7 +264,7 @@ public:
                m_b[bi].failed_breaks++;
                Emit(out, n, ids, c, lv[i], GBE_EVT_REJECTION,
                     (lv[i].kind > 0) ? GBE_SIDE_SELL : GBE_SIDE_BUY,
-                    MathAbs(c.close - lv[i].price) / atr);
+                    MathAbs(c.close - lv[i].price) / atr_lv);
             }
             m_b[bi].closes_beyond = 0;
          }
@@ -216,7 +274,7 @@ public:
             m_b[bi].broken = true;
             Emit(out, n, ids, c, lv[i], GBE_EVT_BREAK,
                  (lv[i].kind > 0) ? GBE_SIDE_BUY : GBE_SIDE_SELL,
-                 MathAbs(c.close - lv[i].price) / atr);
+                 MathAbs(c.close - lv[i].price) / atr_lv);
          }
       }
 

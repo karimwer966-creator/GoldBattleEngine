@@ -78,6 +78,12 @@ void TestRetcodeMapping()
    CHECK(GBE_ExecStateFromRetcode(TRADE_RETCODE_INVALID_VOLUME) == GBE_TXN_REJECTED);
    CHECK(GBE_ExecStateFromRetcode(TRADE_RETCODE_NO_MONEY) == GBE_TXN_REJECTED);
 
+   // CB-08: retcode 0 means "the notification carried no answer". It must never
+   // be read as a refusal, and it must be a final, never-retried state.
+   CHECK(GBE_ExecStateFromRetcode(0) == GBE_TXN_UNKNOWN);
+   CHECK(GBE_ExecStateFromRetcode(0) != GBE_TXN_REJECTED);
+   CHECK(GBE_ExecStateIsFinal(GBE_ExecStateFromRetcode(0)));
+
    CHECK(GBE_ExecStateIsFinal(GBE_TXN_FILLED));
    CHECK(GBE_ExecStateIsFinal(GBE_TXN_PARTIAL));
    CHECK(GBE_ExecStateIsFinal(GBE_TXN_REJECTED));
@@ -324,6 +330,15 @@ void TestRestartFloor()
    CHECK(first.bar_index == 6);
    CHECK(x.Filled() == 1);
 
+   // CB-01: the value the EA PERSISTS on deinit must be the absolute bar, not
+   // the session-local counter. Bars() restarts at 0 every session, so saving
+   // "Bars() - 1" here would write 0 after a single bar and the next session
+   // would seed a floor BELOW bars it has already processed.
+   CHECK(x.BarAbs() == 6);
+   CHECK(x.BarAbs() == first.bar_index);   // what is saved == what the ledger used
+   CHECK(x.Bars() - 1 == 0);               // the old save expression, for contrast
+   CHECK(x.Bars() - 1 != x.BarAbs());
+
    // A second engine seeded with the state of the session that just processed
    // bar 6 must refuse bar 6 and accept bar 7: that is the restart contract.
    CTradeExecutor y;
@@ -337,6 +352,7 @@ void TestRestartFloor()
    y.OnBar(MkApproved(TC0 + 7 * 300, 2007.0), gw, 1);
    CHECK(LastReasonOf(y) == GBE_EXEC_R_OK);
    CHECK(y.LedgerCount() == 2);
+   CHECK(y.BarAbs() == 8);                 // two OnBar calls: 7 then 8, never regressing
 }
 
 // ---------------- 5. identity is stable and reproducible ----------------
@@ -1067,6 +1083,206 @@ void TestCounterConservation()
    CHECK(x.Filled() + x.Partial() + x.Rejected() + x.Unknown() + x.Expired() == x.Intents());
 }
 
+// ---------------- CB-02: a send that yields no retcode is UNKNOWN, not a refusal ----
+// WHO DECIDES: only the gateway knows whether the request ever left the terminal.
+// A gateway that never sent (MAX_OPEN, ID_EXHAUSTED, a preflight refusal) reports
+// a specific reason and no retcode, and that must stay a REJECTED refusal. A
+// gateway that DID send and got no answer reports UNKNOWN_OUTCOME, and that must
+// become an UNKNOWN transaction. CRealGateway now makes that distinction itself;
+// these tests pin both arms of the executor's contract so a future gateway cannot
+// collapse them back into one.
+class CNoAnswerGateway : public CGBE_Gateway
+{
+public:
+   virtual int    Kind() const { return GBE_GW_DRYRUN; }
+   virtual string Name() const { return "noanswer"; }
+   virtual bool   Send(const OrderIntent &in, GatewayAck &ack)
+   {
+      ack.Reset();
+      ack.ok     = false;
+      ack.code   = 0;                             // the server gave no answer
+      ack.reason = GBE_EXEC_R_UNKNOWN_OUTCOME;    // what CRealGateway reports (CB-02)
+      return false;
+   }
+};
+
+// A gateway that refuses BEFORE sending: a genuine refusal, no retcode.
+class CNeverSentGateway : public CGBE_Gateway
+{
+public:
+   virtual int    Kind() const { return GBE_GW_DRYRUN; }
+   virtual string Name() const { return "neversent"; }
+   virtual bool   Send(const OrderIntent &in, GatewayAck &ack)
+   {
+      ack.Reset();
+      ack.ok     = false;
+      ack.code   = 0;
+      ack.reason = GBE_EXEC_R_MAX_OPEN;           // provably never left the terminal
+      return false;
+   }
+};
+
+void TestNoRetcodeIsUnknown()
+{
+   Print("-- Recon: CB-02 no answer after sending is UNKNOWN; never-sent stays REJECTED");
+
+   // --- arm 1: sent, no answer -> UNKNOWN, counted as unknown, never retried ---
+   ExecParams p;
+   MkParamsC(p, 8, 4, 0);
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   CNoAnswerGateway gw;
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+
+   CHECK(x.LastReason() == GBE_EXEC_R_UNKNOWN_OUTCOME);
+   CHECK(x.Unknown() == 1);
+   CHECK(x.Rejected() == 0);
+   CHECK(x.Filled() == 0);
+
+   // An unknown outcome is never retried: the same identity is refused.
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+   CHECK(x.LastReason() == GBE_EXEC_R_IDENTITY_REPLAY);
+   CHECK(x.Unknown() == 1);
+
+   // And it is never released by age: the slot must stay open, because the order
+   // may exist. MAX_OPEN then protects the account instead.
+   x.OnBar(MkApproved(TC0 + 300, 2001.0), gw, 1);
+   x.OnBar(MkApproved(TC0 + 600, 2002.0), gw, 1);
+   x.OnBar(MkApproved(TC0 + 900, 2003.0), gw, 1);
+   x.OnBar(MkApproved(TC0 + 1200, 2004.0), gw, 1);
+   x.OnBar(MkApproved(TC0 + 1500, 2005.0), gw, 1);
+   CHECK(x.Expired() == 0);                      // nothing was cancelled or aged out
+
+   // --- arm 2: refused before sending -> REJECTED, NOT unknown ---
+   CTradeExecutor y;
+   CHECK(y.Init(p));
+   CNeverSentGateway ns;
+   y.OnBar(MkApproved(TC0, 2000.0), ns, 1);
+   CHECK(y.LastReason() == GBE_EXEC_R_MAX_OPEN);
+   CHECK(y.Rejected() == 1);                     // a real refusal
+   CHECK(y.Unknown() == 0);                      // not an unknown outcome
+   CHECK(y.Filled() == 0);
+   // A refusal never blocks a retry of the same identity (different price here,
+   // but the point is that nothing is left dangling).
+   y.OnBar(MkApproved(TC0 + 300, 2001.0), ns, 1);
+   CHECK(y.Rejected() == 2);
+}
+
+// ---------------- CB-09: "never sent" is not "timed out" ----------------
+// Builds the branch through the registry, because no public executor flow can
+// produce it today: OnBar always resolves a reservation in the same call, so a
+// ticketless non-final reservation is DEFENSIVE state (a future async send path
+// would produce it). The test does not pretend to drive ExpireOld; it pins the
+// vocabulary and the pre-existing refusal behaviour, and it documents the
+// unreachable branch honestly instead of claiming coverage for it.
+void TestNeverSentIsNotTimeout()
+{
+   Print("-- Recon: CB-09 NEVER_SENT is a distinct reason, not TIMEOUT");
+
+   // Distinct code, inside the reason table, and above every pre-existing value
+   // (the enum is append-only and printed by name, so a collision would silently
+   // relabel historical records).
+   CHECK(GBE_EXEC_R_NEVER_SENT != GBE_EXEC_R_TIMEOUT);
+   CHECK(GBE_EXEC_R_NEVER_SENT != GBE_EXEC_R_UNKNOWN_OUTCOME);
+   CHECK(GBE_EXEC_R_NEVER_SENT == 22);
+   CHECK(GBE_EXEC_R_NEVER_SENT < GBE_EXEC_MAX_REASONS);
+   CHECK(GBE_EXEC_R_RECOVERY_NOT_SUPPORTED == 21);      // nothing below it moved
+
+   // The state the branch exists for IS representable in the registry: a live
+   // reservation with no ticket, in a non-final state.
+   CActiveOrderRegistry rg;
+   rg.Reset();
+   const int slot = rg.Reserve((ulong)0xABCD, 0x11, 0x22, GBE_BUY, 0.10, GBE_GW_DRYRUN, 3, TC0);
+   CHECK(slot >= 0);
+   ActiveOrder e;
+   CHECK(rg.Get(slot, e));
+   CHECK(e.ticket == 0);                               // nothing reached the broker
+   CHECK(e.state == GBE_TXN_PENDING);
+   CHECK(!rg.Releasable(slot));                        // unresolved: must keep the slot
+
+   // Regression: a preflight refusal stays a refusal, is counted, and is never
+   // relabelled as an expiry.
+   ExecParams p;
+   MkParamsC(p, 8, 1, 0);                    // timeout = 1 bar
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+
+   CDryRunGateway gw;
+   gw.SetRejectNext(GBE_EXEC_R_PREFLIGHT_FAILED);
+   x.OnBar(MkApproved(TC0, 2000.0), gw, 1);
+   CHECK(x.LastReason() == GBE_EXEC_R_PREFLIGHT_FAILED);
+   CHECK(x.Rejected() == 1);
+   CHECK(x.ReasonCount(GBE_EXEC_R_NEVER_SENT) == 0);
+   CHECK(x.ReasonCount(GBE_EXEC_R_TIMEOUT) == 0);
+
+   // Terminal refusal is released on the next bar without inventing an expiry.
+   x.OnBar(MkApproved(TC0 + 300, 2001.0), gw, 1);
+   CHECK(x.ReasonCount(GBE_EXEC_R_NEVER_SENT) == 0);
+   CHECK(x.ReasonCount(GBE_EXEC_R_TIMEOUT) == 0);
+   CHECK(x.Expired() == 0);
+   // LIMITATION (must stay visible): releasing the EXPIRED reason by ageing a
+   // ticket-bearing order is NOT covered here, because CDryRunGateway opens
+   // every order FILLED, so nothing ever lingers long enough to expire. That
+   // path needs a gateway stub that acknowledges without filling.
+}
+
+// ---------------- CB-11: the reason table is a closed, bounded vocabulary ----
+// m_reason[] is indexed by ENUM_GBE_EXEC_REASON in three places. Two of them
+// already guard the index; EndBar() did not, so a foreign or negative code would
+// have written outside the table. These assertions pin the table's shape so a
+// future append cannot silently break the counting or the log vocabulary.
+void TestReasonTable()
+{
+   Print("-- Recon: CB-11 reason vocabulary is contiguous and bounded");
+
+   // Every value the enum defines must be unique and inside the table. Built by
+   // hand because MQL5 has no enum reflection: if a code is added, this test is
+   // meant to be edited alongside it.
+   const int all[] = {
+      GBE_EXEC_R_OK, GBE_EXEC_R_DISABLED, GBE_EXEC_R_NO_APPROVAL,
+      GBE_EXEC_R_NOT_CONFIGURED, GBE_EXEC_R_BAD_INTENT, GBE_EXEC_R_GATEWAY_REFUSED,
+      GBE_EXEC_R_GATEWAY_NOT_IMPLEMENTED, GBE_EXEC_R_GATEWAY_MISMATCH,
+      GBE_EXEC_R_MAX_OPEN, GBE_EXEC_R_DUPLICATE_INTENT, GBE_EXEC_R_ID_EXHAUSTED,
+      GBE_EXEC_R_TIMEOUT, GBE_EXEC_R_KILL_SWITCH, GBE_EXEC_R_REAL_SEND_LOCKED,
+      GBE_EXEC_R_TRADE_NOT_ALLOWED, GBE_EXEC_R_NOT_DEMO,
+      GBE_EXEC_R_SYMBOL_TRADE_DISABLED, GBE_EXEC_R_UNKNOWN_OUTCOME,
+      GBE_EXEC_R_IDENTITY_REPLAY, GBE_EXEC_R_PREFLIGHT_FAILED,
+      GBE_EXEC_R_REGISTRY_FULL, GBE_EXEC_R_RECOVERY_NOT_SUPPORTED,
+      GBE_EXEC_R_NEVER_SENT
+   };
+   const int n = ArraySize(all);
+   CHECK(n == GBE_EXEC_MAX_REASONS);          // no code without a table slot
+
+   int bad_range = 0, dupes = 0;
+   for(int i = 0; i < n; i++)
+   {
+      if(all[i] < 0 || all[i] >= GBE_EXEC_MAX_REASONS) bad_range++;
+      for(int j = i + 1; j < n; j++) if(all[i] == all[j]) dupes++;
+   }
+   CHECK(bad_range == 0);
+   CHECK(dupes == 0);
+
+   // Every slot is reachable: the codes must cover 0..MAX-1 exactly once.
+   bool seen[];
+   ArrayResize(seen, GBE_EXEC_MAX_REASONS);
+   ArrayInitialize(seen, false);
+   for(int i = 0; i < n; i++)
+      if(all[i] >= 0 && all[i] < GBE_EXEC_MAX_REASONS) seen[all[i]] = true;
+   int holes = 0;
+   for(int i = 0; i < GBE_EXEC_MAX_REASONS; i++) if(!seen[i]) holes++;
+   CHECK(holes == 0);
+
+   // ReasonCount must refuse anything outside the table instead of reading it.
+   ExecParams p;
+   MkParamsC(p);
+   CTradeExecutor x;
+   CHECK(x.Init(p));
+   CHECK(x.ReasonCount(-1) == 0);
+   CHECK(x.ReasonCount(GBE_EXEC_MAX_REASONS) == 0);
+   CHECK(x.ReasonCount(GBE_EXEC_MAX_REASONS + 1000) == 0);
+}
+
 void OnStart()
 {
    g_tests_run = 0;
@@ -1087,5 +1303,8 @@ void OnStart()
    TestDuplicateTicketSafety();   // R3
    TestUnknownStaysOpen();        // R4
    TestCounterConservation();     // R5
+   TestNoRetcodeIsUnknown();      // CB-02
+   TestNeverSentIsNotTimeout();   // CB-09
+   TestReasonTable();             // CB-11
    GBE_Summary();
 }

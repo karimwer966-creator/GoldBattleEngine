@@ -17,7 +17,7 @@
 #define GBE_EXEC_MAX_EVIDENCE  8
 #define GBE_EXEC_JOURNAL_CAP   64     // fixed journal capacity (diagnostic ring)
 #define GBE_EXEC_LEDGER_CAP    128    // fixed idempotency ledger (protection, not diagnostic)
-#define GBE_EXEC_MAX_REASONS   22     // must stay above the highest GBE_EXEC_R_* value
+#define GBE_EXEC_MAX_REASONS   23     // must stay above the highest GBE_EXEC_R_* value
 #define GBE_EXEC_DEAL_CAP      16     // deal tickets remembered per intent (owned by the registry)
 
 // Append-only: printed in the log and asserted in tests.
@@ -66,7 +66,8 @@ enum ENUM_GBE_EXEC_REASON
    GBE_EXEC_R_IDENTITY_REPLAY         = 18,   // bar/identity already processed (restart guard)
    GBE_EXEC_R_PREFLIGHT_FAILED        = 19,   // platform refused the order before sending (price/stops/volume/margin)
    GBE_EXEC_R_REGISTRY_FULL           = 20,   // no authority order slot left: refused BEFORE the gateway was called
-   GBE_EXEC_R_RECOVERY_NOT_SUPPORTED  = 21    // broker state cannot be authoritatively restored after restart
+   GBE_EXEC_R_RECOVERY_NOT_SUPPORTED  = 21,   // broker state cannot be authoritatively restored after restart
+   GBE_EXEC_R_NEVER_SENT              = 22    // aged out while no order ticket ever existed: nothing to cancel, nothing at the broker
 };
 
 // Where one deal notification went. The EA counts a notification as "applied"
@@ -217,8 +218,15 @@ struct ExecParams
 
 // Broker retcode -> transaction state. Pure, so the tests can drive it
 // without a terminal. Unknown outcomes are UNKNOWN and are never retried.
+//
+// retcode 0 means "this notification carried no answer from the server". It is
+// NOT a refusal: mapping it to REJECTED would let a missing answer look like a
+// denial of service. It maps to UNKNOWN, which is never retried and never
+// released by age (audit CB-08). Callers still guard explicitly, but the mapping
+// itself must be safe on its own.
 ENUM_GBE_TXN_STATE GBE_ExecStateFromRetcode(const uint retcode)
 {
+   if(retcode == 0)                           return GBE_TXN_UNKNOWN;
    if(retcode == TRADE_RETCODE_DONE)          return GBE_TXN_FILLED;
    if(retcode == TRADE_RETCODE_DONE_PARTIAL)  return GBE_TXN_PARTIAL;
    if(retcode == TRADE_RETCODE_PLACED)        return GBE_TXN_SENT;

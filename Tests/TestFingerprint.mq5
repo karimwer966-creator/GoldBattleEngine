@@ -103,6 +103,7 @@ ulong MakeFp(const int variant)
       case 13: ex = 25; break;
       case 14: mb = 65; break;
       case 15: { const int t = w[0]; w[0] = w[1]; w[1] = t; } break;   // الترتيب مهم
+      case 16: return GBE_ConfigFingerprint(sym, m5, htf, atr, w, k, tr, bc, ex, mb, true);  // CB-05
    }
    return GBE_ConfigFingerprint(sym, m5, htf, atr, w, k, tr, bc, ex, mb);
 }
@@ -157,12 +158,12 @@ void TestConfigFingerprint()
    Print("-- config fingerprint");
    const ulong base = MakeFp(0);
    CHECK(MakeFp(0) == base);                     // حتمية
-   for(int v = 1; v <= 15; v++)
+   for(int v = 1; v <= 16; v++)
       CHECK(MakeFp(v) != base);                  // كل حقل يغيّر البصمة
 
    int clashes = 0;
-   for(int i = 0; i <= 15; i++)
-      for(int j = i + 1; j <= 15; j++)
+   for(int i = 0; i <= 16; i++)
+      for(int j = i + 1; j <= 16; j++)
          if(MakeFp(i) == MakeFp(j)) clashes++;
    CHECK(clashes == 0);
 
@@ -172,6 +173,21 @@ void TestConfigFingerprint()
    CHECK(off != base);
 
    PrintFormat("   EA-default config fingerprint (XAUUSD) = %s", GBE_Hex64(base));
+
+   // Known-answer vector (event-stream identity). Reproduced OUTSIDE MQL5 by an
+   // independent reimplementation of CFingerprint (FNV-1a 64 over "name=value;")
+   // and matching the value recorded in docs/HANDOFF_v1.20.md, so it is a real
+   // constant of the current logic, not a captured log line. Pinning it turns a
+   // print into an assertion: any field added to the fingerprint without a
+   // documented migration now fails the build's test run instead of silently
+   // orphaning every archived event file.
+   CHECK(GBE_Hex64(base) == "EFAAEAF1CE71C0B0");
+
+   // CB-05: the per-timeframe ATR switch changes emitted strengths, so it must
+   // change the fingerprint (variant 16). The default false path is variant 0,
+   // which is asserted above to equal the archived golden value, i.e. enabling
+   // the flag can never reuse an event file written under the old behaviour.
+   CHECK(MakeFp(16) != base);
 }
 
 void TestStoreV2()

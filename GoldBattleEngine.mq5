@@ -34,6 +34,7 @@
 // + حتى InpMaxBattles حدث EXPIRED. لذلك يُرفض InpMaxBattles الأكبر من (GBE_OUT_CAP - 30).
 #define GBE_OUT_CAP     256
 #define GBE_OUT_RESERVE (3 * GBE_NTF * 2)
+#define GBE_TF_SCAN_MAX 64   // CB-05: max rows read per timeframe per closed M5 bar (bounded, self-healing)
 
 input ENUM_GBE_EXEC_MODE InpExecMode  = GBE_EXEC_DISABLED;  // وضع التنفيذ (افتراضي: معطّل)
 input int                InpM5Bars    = 10000;              // عمق تاريخ M5
@@ -55,6 +56,10 @@ input double             InpTailRatio   = 0.5;              // الدفاع: ن�
 input int                InpBreakCloses = 2;                // الكسر: عدد الإغلاقات المتتالية
 input int                InpExpireBars  = 24;               // شموع الخمول قبل انتهاء المعركة
 input int                InpMaxBattles  = 64;               // سعة المعارك النشطة (تقني)
+// CB-05: strength = range / ATR. false = legacy behaviour: every level is
+// normalised by the single M5 ATR (the v1.20 baseline, fingerprint unchanged).
+// true = each level is normalised by the ATR of its own timeframe.
+input bool               InpAtrPerTimeframe = false;        // تطبيع القوة بـATR كل إطار (يغيّر الأحداث ⇒ أرشفة)
 
 // ---- محلّل السيطرة (Control Analyzer) ----
 // يقرأ أحداث المعركة فقط. الأوزان 1.0 = محايد تقنياً (لا تفضيل).
@@ -150,6 +155,8 @@ CRingBuffer<MarketEvent>  g_events;      // الذاكرة القصيرة (Hybri
 CEventStore               g_store;       // السجل التاريخي (Hybrid)
 CEventIdGenerator         g_ids;
 CIncrementalATR           g_atr;
+CIncrementalATR           g_atr_tf[GBE_NTF];   // CB-05: one ATR per timeframe (D1..M5), only when InpAtrPerTimeframe
+datetime                  g_atr_last[GBE_NTF]; // CB-05: last bar consumed per timeframe
 CMarketStateMachine       g_sm;
 CLevelBook                g_book;
 CBattleTracker            g_battles;
@@ -415,55 +422,66 @@ void Record(MarketEvent &e)
    if(e.type == GBE_EVT_BATTLE_EVICTED) g_n_evicted++;
 }
 
-// كشف أحداث المعركة لشمعة M5 مغلقة. يُستدعى قبل تحديث ATR (ATR قبل الشمعة).
-// مزامنة المستويات في Intelligence/LevelSync.mqh (مختبَرة في TestLevels).
-int Detect(const MqlRates &r, CEventIdGenerator &ids)
+// CB-05 helper: advance the per-timeframe ATRs by the bars of each timeframe
+// that closed at or before T. Closed bars only (shift >= 1 through CMarketData),
+// chronological order, each bar consumed exactly once.
+//
+// Scope: only frames the tracker is allowed to READ a level from are advanced.
+// CLevelBook::Init() rejects a zero window, so g_book.Tf(k) is always one of the
+// five, but Frame() can still return NULL for an uninitialised frame; the guard
+// below is what keeps this from being called on a dead pointer.
+//
+// Cost: the scan starts at the NEWEST bar and stops at the first bar already
+// consumed, so the normal case (one M5 step, at most one new bar per timeframe)
+// touches a handful of entries, not the whole frame. Walking the whole frame on
+// every closed M5 bar would be ~5 x InpHtfBars reads per bar for nothing.
+// Applying in reverse index order keeps the ATR update chronological, which
+// matters after a disconnection that delivers several bars at once.
+void UpdateTfAtr(const datetime T)
 {
-   if(!g_detect || !g_atr.IsReady()) return 0;
-   GBE_SyncLevels(g_book, g_data, r.time);
-   const int nl = g_book.Collect(g_levels);
-   return g_battles.OnBar(r, g_atr.Value(), g_levels, nl, ids, g_out);
-}
+   MqlRates q;
+   for(int k = 0; k < GBE_NTF; k++)
+   {
+      CMarketData *f = g_data.Frame(g_book.Tf(k));
+      if(f == NULL || !f.IsReady()) continue;
+      const ENUM_TIMEFRAMES tfp = g_book.Tf(k);
+      const int    n    = f.Count();
+      const datetime last = g_atr_last[k];
 
-// Warm-up: يُمرّر التاريخ المحمّل على ATR وعلى الكواشف (لتتكوّن النوافذ والمعارك).
-// الأحداث الناتجة لا تُسجّل ولا تستخدم مولّد المعرّفات الحقيقي؛ تُغذّى فقط لآلة
-// حالة السوق كي تبدأ من حالة تاريخية متسقة. لا يُغذّى محلّل السيطرة هنا لأن أحداث
-// warm-up ليست في EventStore، فتغذيتها تجعل نتيجة السيطرة غير قابلة لإعادة الإنتاج.
-// عدّادات المتتبّع (created/expired/evicted) تشمل الـ warm-up، فتُؤخذ لقطة منها هنا
-// لمقارنة أحداث النهاية المسجّلة بما حدث بعد الـ warm-up فقط.
-void WarmUp(CMarketData *m5)
-{
-   MqlRates r;
-   CEventIdGenerator scratch;
-   const int n = m5.Count();
-   for(int s = n - 1; s >= 0; s--)
-   {
-      if(!m5.Bar(s, r))
+      // 1) Rows are chosen by the pure selector (unit-tested in
+      //    Tests/TestPhase3::TestClosedRowSelection) so the shipped loop and the
+      //    tested loop are the same code, not two look-alikes.
+      //
+      //    Fixed stack buffer, no allocation, and the fill stops at the
+      //    watermark: the normal case reads 1-3 rows per timeframe, not the whole
+      //    frame. GBE_TF_SCAN_MAX only matters after a long gap; if it is ever
+      //    hit, the oldest GBE_TF_SCAN_MAX rows are consumed now and the rest on
+      //    a later call, so the outcome is late, never wrong.
+      datetime times[GBE_TF_SCAN_MAX];
+      const int scan = (n < GBE_TF_SCAN_MAX) ? n : GBE_TF_SCAN_MAX;
+      int got = 0;
+      for(int s = 0; s < scan; s++)
       {
-         g_data_bad++;
-         if(g_data_bad <= 5) PrintFormat("[DATA] INVALID_MARKET_DATA | warm-up bar unreadable (shift %d); execution will remain blocked", s);
-         continue;
+         if(!f.Bar(s, q)) break;                    // unusable record: stop here
+         times[s] = q.time;
+         got++;
+         if(q.time <= last) break;                  // reached the watermark: no need to read further
       }
-      if(!GBE_ValidClosedRatesBar(r))
+      if(got == 0) continue;
+
+      int first = -1;
+      int fresh = 0;
+      if(!GBE_SelectClosedRows(times, got, (datetime)PeriodSeconds(tfp), T, last, first, fresh))
+         continue;
+
+      // 2) apply oldest-first so the ATR sees a chronological series
+      for(int j = first + fresh - 1; j >= first; j--)
       {
-         g_data_bad++;
-         if(g_data_bad <= 5) PrintFormat("[DATA] INVALID_MARKET_DATA | warm-up OHLC invalid (shift %d); execution will remain blocked", s);
-         continue;
+         if(!f.Bar(j, q)) continue;
+         g_atr_tf[k].Update(q.high, q.low, q.close);
+         g_atr_last[k] = q.time;
       }
-      const int ne = Detect(r, scratch);
-      for(int j = 0; j < ne; j++) g_sm.Process(g_out[j]);
-      g_sm.OnBarClose(r.time);
-      g_atr.Update(r.high, r.low, r.close);
    }
-   if(g_detect)
-   {
-      g_w_created = g_battles.Created();
-      g_w_expired = g_battles.Expired();
-      g_w_evicted = g_battles.Evicted();
-   }
-   g_warm = true;
-   PrintFormat("[WARMUP] bars=%d | ATR ready=%s | active battles=%d",
-               n, g_atr.IsReady() ? "yes" : "no", g_detect ? g_battles.ActiveCount() : 0);
 }
 
 // إغلاق شمعة في محلّل الـ Replay (نفس ما يفعله المسار الحي بعد تغذية الشمعة)
@@ -814,6 +832,7 @@ string ExecReasonName(const int r)
       case GBE_EXEC_R_PREFLIGHT_FAILED:        return "PREFLIGHT_FAILED";
       case GBE_EXEC_R_REGISTRY_FULL:           return "REGISTRY_FULL";
       case GBE_EXEC_R_RECOVERY_NOT_SUPPORTED:  return "RECOVERY_NOT_SUPPORTED";
+      case GBE_EXEC_R_NEVER_SENT:              return "NEVER_SENT";
    }
    return "?";
 }
@@ -1287,6 +1306,11 @@ int OnInit()
    if(!g_events.Init(512))                            return INIT_FAILED;
    if(!g_data.Init(_Symbol, InpM5Bars, InpHtfBars))   return INIT_FAILED;
    if(!g_atr.Init(InpAtrPeriod))                      return INIT_PARAMETERS_INCORRECT;
+   if(InpAtrPerTimeframe)
+   {
+      for(int k = 0; k < GBE_NTF; k++)
+         if(!g_atr_tf[k].Init(InpAtrPeriod)) return INIT_PARAMETERS_INCORRECT;
+   }
    if(!g_sm.Init(32, 24) || !g_sm.LoadDefaultRules()) return INIT_FAILED;
 
    if(InpDetect)
@@ -1312,7 +1336,11 @@ int OnInit()
          Print("GoldBattleEngine: نوافذ المستويات غير صالحة (فعّل إطاراً واحداً على الأقل بقيمة > 0)");
          return INIT_PARAMETERS_INCORRECT;
       }
-      if(!g_battles.Init(p, InpMaxBattles)) return INIT_PARAMETERS_INCORRECT;
+      // No separate "per-tf ATR without any level window" check: g_book.Init(w)
+      // above already rejects an all-zero window set, so that state cannot be
+      // reached here. With at least one window enabled the flag is meaningful
+      // (timeframes whose ATR is not ready fall back to the M5 ATR).
+      if(!g_battles.Init(p, InpMaxBattles, InpAtrPerTimeframe)) return INIT_PARAMETERS_INCORRECT;
       g_detect = true;
    }
 
@@ -1549,7 +1577,8 @@ int OnInit()
          fb = InpBreakCloses; fe = InpExpireBars; fm = InpMaxBattles;
       }
       g_fp = GBE_ConfigFingerprint(_Symbol, InpM5Bars, InpHtfBars, InpAtrPeriod,
-                                   fw, fk, ft, fb, fe, fm);
+                                   fw, fk, ft, fb, fe, fm,
+                                   (g_detect && InpAtrPerTimeframe));
    }
 
    if(InpLogEvents)
@@ -1633,7 +1662,12 @@ int OnInit()
                g_exec_on ? "on" : "off", g_exec_on ? GwName(g_xp.gateway) : "none",
                GBE_EXEC_JOURNAL_CAP, g_exec.RegistryCapacity(), GBE_EXEC_DEAL_CAP,
                GBE_Hex64(g_fp));
-   PrintFormat("[SAFETY] refusal vocabulary (named in [EXEC]/[RISK]/[DEAL]/[REGISTRY]/[RECON] lines) | DEMO_ACCOUNT_REQUIRED | REAL_ACCOUNT_BLOCKED (no input can authorize a real send) | EXECUTION_LOCK_DISABLED | INVALID_MARKET_DATA | INSUFFICIENT_HISTORY | NO_VALID_DECISION | RISK_REJECTED | REGISTRY_FULL | DUPLICATE_INTENT | ORDER_TICKET_MISSING | UNMATCHED_DEAL | UNKNOWN_EXECUTION_STATE | RECOVERY_NOT_SUPPORTED | account demo=%s | release lock=%s",
+   // Only tokens the engine can actually print are listed here. The situation
+   // vocabulary (INVALID_MARKET_DATA, INSUFFICIENT_HISTORY, UNMATCHED_DEAL) is
+   // emitted by [DATA]/[DEAL] lines; every order-level refusal is a named
+   // GBE_EXEC_R_* value printed by ExecReasonName. Mixing the two vocabularies
+   // made earlier banners promise reasons that never appear (audit CB-10).
+   PrintFormat("[SAFETY] refusal vocabulary | order-level (GBE_EXEC_R_* named in [EXEC] lines): DISABLED, NO_APPROVAL, NOT_CONFIGURED, BAD_INTENT, GATEWAY_REFUSED, GATEWAY_NOT_IMPLEMENTED, GATEWAY_MISMATCH, MAX_OPEN, DUPLICATE_INTENT, ID_EXHAUSTED, TIMEOUT, KILL_SWITCH, REAL_SEND_LOCKED, TRADE_NOT_ALLOWED, NOT_DEMO, SYMBOL_TRADE_DISABLED, UNKNOWN_OUTCOME, IDENTITY_REPLAY, PREFLIGHT_FAILED, REGISTRY_FULL, RECOVERY_NOT_SUPPORTED | situation-level ([DATA]/[DEAL]/[RISK] lines): INVALID_MARKET_DATA, INSUFFICIENT_HISTORY, UNMATCHED_DEAL, DAILY_LOSS_UNKNOWN | REAL account: BLOCKED (no input can authorize a real send) | account demo=%s | release lock=%s",
                ((AccountInfoInteger(ACCOUNT_TRADE_MODE) == (long)ACCOUNT_TRADE_MODE_DEMO) ? "yes" : "no"),
                InpExecReleaseLock ? "ON" : "OFF");
    return INIT_SUCCEEDED;
@@ -1847,6 +1881,7 @@ void OnTick()
          }
 
          g_atr.Update(r.high, r.low, r.close);
+         if(InpAtrPerTimeframe) UpdateTfAtr(r.time);
          g_bars_done++;
          // المراحل التالية: Risk → Execute
       }
@@ -2027,7 +2062,7 @@ void OnDeinit(const int reason)
       Transaction tx;
       tx.Reset();
       const bool has = g_exec.JournalAt(0, tx);
-      const long lb = g_exec.Bars() - 1;
+      const long lb = g_exec.BarAbs();          // absolute bar, not Bars()-1 (session-local)
       const ulong id = has ? tx.identity : (ulong)0;
       if(g_exec_state.Save(lb, id, g_fp_exec))
          PrintFormat("[EXEC] restart state saved | floor bar=%I64d | identity=%s | file=%s", lb, GBE_Hex64(id), InpExecStateFile);
