@@ -121,20 +121,6 @@ public:
    CBattleTracker() : m_cap(0), m_next(1), m_evicted(0), m_expired(0), m_overflow(0), m_exact_tf_atr(false)
    { m_p.Reset(); ClearAtr(); }
 
-   // CB-05: exact_tf_atr=false is the v1.20 behaviour (one M5 ATR for every
-   // level). The single-argument overload below keeps every existing caller
-   // byte-identical and leaves the flag at its default.
-   bool Init(const BattleParams &p, const int capacity, const bool exact_tf_atr)
-   {
-      const bool ok = Init(p, capacity);
-      // Configuration follows a SUCCESSFUL init only: a rejected configuration
-      // must not leave a half-configured tracker behind, and a re-init must not
-      // inherit ATRs from the previous one.
-      m_exact_tf_atr = ok ? exact_tf_atr : false;
-      ClearAtr();
-      return ok;
-   }
-
    bool Init(const BattleParams &p, const int capacity)
    {
       if(!p.Valid() || capacity <= 0) return false;
@@ -144,6 +130,26 @@ public:
       if(ArrayResize(m_b, capacity) != capacity) { m_cap = 0; return false; }
       Reset();
       return true;
+   }
+
+   // CB-05: exact_tf_atr=false is the v1.20 behaviour (one M5 ATR for every
+   // level). The two-argument overload above keeps every existing caller
+   // byte-identical and leaves the flag at its default.
+   //
+   // Declared AFTER the overload it calls on purpose: the body below resolves
+   // Init(p, capacity), so that overload must already be declared when this one
+   // is parsed. (This codebase already relies on forward member use elsewhere,
+   // e.g. CControlAnalyzer::Init -> Reset, but not on forward overload
+   // resolution, which is a different question.)
+   bool Init(const BattleParams &p, const int capacity, const bool exact_tf_atr)
+   {
+      const bool ok = Init(p, capacity);
+      // Configuration follows a SUCCESSFUL init only: a rejected configuration
+      // must not leave a half-configured tracker behind, and a re-init must not
+      // inherit ATRs from the previous one.
+      m_exact_tf_atr = ok ? exact_tf_atr : false;
+      ClearAtr();
+      return ok;
    }
 
    void Reset()

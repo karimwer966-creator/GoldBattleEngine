@@ -532,15 +532,15 @@ void WarmUp(CMarketData *m5)
       // timeframe whose ATR needs more history than InpM5Bars covers falls back
       // to the M5 ATR for its levels, which is exactly the behaviour the flag is
       // meant to replace. Name the timeframes that did not make it.
-      string ok = "", no = "";
+      string ready_tf = "", fallback_tf = "";
       for(int k = 0; k < GBE_NTF; k++)
       {
          const string nm = TfShort(k);   // g_book.Tf(k) is always GBE_NTF order
-         if(g_atr_tf[k].IsReady()) { if(ok != "") ok += ","; ok += nm; }
-         else                      { if(no != "") no += ","; no += nm; }
+         if(g_atr_tf[k].IsReady()) { if(ready_tf    != "") ready_tf    += ","; ready_tf    += nm; }
+         else                      { if(fallback_tf != "") fallback_tf += ","; fallback_tf += nm; }
       }
       PrintFormat("[WARMUP] per-tf ATR: ready=%s | fallback to M5 ATR=%s | note: raise InpM5Bars if a higher timeframe is missing",
-                  (ok == "" ? "none" : ok), (no == "" ? "none" : no));
+                  (ready_tf == "" ? "none" : ready_tf), (fallback_tf == "" ? "none" : fallback_tf));
    }
 }
 
@@ -1396,13 +1396,11 @@ int OnInit()
          Print("GoldBattleEngine: نوافذ المستويات غير صالحة (فعّل إطاراً واحداً على الأقل بقيمة > 0)");
          return INIT_PARAMETERS_INCORRECT;
       }
+      // No separate "per-tf ATR without any level window" check: g_book.Init(w)
+      // above already rejects an all-zero window set, so that state cannot be
+      // reached here. With at least one window enabled the flag is meaningful
+      // (timeframes whose ATR is not ready fall back to the M5 ATR).
       if(!g_battles.Init(p, InpMaxBattles, InpAtrPerTimeframe)) return INIT_PARAMETERS_INCORRECT;
-      if(InpAtrPerTimeframe && InpWinM5 == 0 && InpWinD1 == 0 && InpWinH4 == 0 &&
-         InpWinH1 == 0 && InpWinM15 == 0)
-      {
-         Print("GoldBattleEngine: InpAtrPerTimeframe=true بلا أي نافذة مستويات مفعّلة لا معنى له.");
-         return INIT_PARAMETERS_INCORRECT;
-      }
       g_detect = true;
    }
 
