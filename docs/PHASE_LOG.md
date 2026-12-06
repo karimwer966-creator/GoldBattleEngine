@@ -288,3 +288,79 @@ expose, and fixing them needs a compiler, not more prose.
 4. Only then the tester pass, CG-4a/4b/4c, and CG-5.
 5. Flip `GBE_REAL_RECOVERY_SUPPORTED` to `true` **last**, with CG-5 evidence in
    hand. Not before.
+
+---
+
+## Phase 7A — blocked at the first action, returned to DG
+
+**Date:** 2026-12-06T23:52:56Z. **Outcome: STOPPED AT TOOLCHAIN GATE. No code changed.**
+
+Phase 7A's first action was to verify the toolchain and to stop if any check
+failed. All three failed:
+
+```
+$ which metaeditor64
+exit=1
+
+$ ls "/home/user/.wine/drive_c/Program Files/MetaTrader 5/metaeditor64.exe"
+ls: cannot access '...': No such file or directory
+   (also tried /opt/metatrader5, /opt/mt5, /usr/share/metatrader5,
+    ~/.mt5, /mnt/c/Program Files/MetaTrader 5 — none exist)
+
+$ "<path>/metaeditor64.exe /? 2>&1 | head -5"
+bash: <path>/metaeditor64.exe: No such file or directory
+exit=127
+```
+
+Nothing changed between Phase 6 and 7A: same host, same sandbox, no package
+manager access, and mql5.com still unreachable, so the toolchain was not merely
+missing but still unobtainable. Phase 6's DG actions remain in force and were
+re-verified rather than assumed:
+
+- `Execution/RealGateway.mqh:52` — `#define GBE_REAL_RECOVERY_SUPPORTED false`
+- `Presets/production_personal.set:1-8` — hard warning intact
+- Status — READY-FOR-COMPILE
+
+### C1–C13: none executed
+
+Every item in Phase 7A depends on a compiler or a terminal. C1 (compile) has
+nothing to run. C3 (execute tests) needs EX5 binaries that C2 could not produce.
+C5–C9 need the Strategy Tester. C13 is explicitly conditional on C9 evidence, so
+the flag does not flip — which is the gate working as designed, not a failure to
+perform.
+
+Recording this as a stopped attempt rather than an omission matters: it is the
+third consecutive phase where the same wall was hit, and each time the correct
+response was to stop and say so rather than to substitute static checks for
+execution evidence.
+
+### C10 needs a decision before it can be implemented
+
+C10 offers two ways to close F1, and the choice is consequential enough that it
+should be made deliberately rather than while blocked:
+
+- **(a) preset → `InpExecDemoOnly=true`.** The file becomes loadable. But it also
+  becomes a preset that cannot place a real order, so the production-intent
+  document would describe sending while forbidding it.
+- **(b) relax `OnInit:1297`** to accept `false` on a real account with an explicit
+  operator acknowledgement.
+
+I lean to **(a)**, on the grounds that a safety gate should be closed by changing
+the configuration, not by adding an acknowledgement that turns the gate off. But
+(b) is defensible if the intent is that this preset must eventually place real
+orders. **This will be implemented when a toolchain exists**, because either
+option needs a compile to confirm it did not break init, and F3's test
+(`Tests/TestOnInit.mq5`, C11) is precisely the thing that cannot be written
+honestly without being able to run it.
+
+### C12 — design objection recorded now
+
+C12 asks to replace the unconditional fail-closed block at `:1344` with
+`if(!GBE_REAL_RECOVERY_SUPPORTED) return INIT_FAILED;` so the flag becomes
+load-bearing. The change is correct in intent, and I have not made it because it
+cannot be compiled or run. One consequence should be on the record before it is
+made: **that edit is the one that makes a real send reachable by flipping a
+single `#define`.** Today init refuses real sessions unconditionally; after C12,
+init succeeds when the flag is true. Flipping the flag must therefore stay gated
+on CG-5 executed evidence (C13), and the two changes should not be committed
+close together, or the flip becomes a one-line action with no visible review.
