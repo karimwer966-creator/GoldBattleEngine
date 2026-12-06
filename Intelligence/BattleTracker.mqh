@@ -160,6 +160,29 @@ public:
    int OnBar(const MqlRates &c, const double atr, const BattleLevel &lv[], const int nlv,
              CEventIdGenerator &ids, MarketEvent &out[])
    {
+      return OnBar(c, atr, NULL, lv, nlv, ids, out);
+   }
+
+   // Timeframe-aware overload. atrs supplies the ATR of the timeframe a level
+   // belongs to; pass NULL (or an all-disabled set) to keep the single-ATR
+   // behaviour of the previous overload exactly (audit CB-05).
+   //
+   // The detectors use the ATR TWICE: as the threshold (attack_k * ATR) and as
+   // the divisor that turns a range into a strength. Substituting a level's own
+   // ATR therefore changes WHICH events fire, not only how they are scored: a
+   // higher-timeframe ATR raises that level's threshold and can suppress an
+   // event, a lower one can create one. That is the intended correction (a D1
+   // level must be judged against D1 volatility, not M5), and it is also why
+   // enabling it must change the config fingerprint.
+   //
+   // The coarse gate below still requires a usable M5 ATR, so a completely dead
+   // feed produces nothing either way; per-level, a level whose own ATR is
+   // unknown (slot disabled) falls back to the M5 ATR rather than dividing by
+   // zero or inventing a value.
+   int OnBar(const MqlRates &c, const double atr, const BattleAtrSet *atrs,
+             const BattleLevel &lv[], const int nlv,
+             CEventIdGenerator &ids, MarketEvent &out[])
+   {
       int n = 0;
       if(m_cap == 0 || atr <= 0.0) return 0;
       for(int i = 0; i < m_cap; i++) m_b[i].touched = false;
@@ -169,10 +192,13 @@ public:
          double st = 0.0;
          ENUM_GBE_SIDE sd = GBE_SIDE_NONE;
          int bi = Find(lv[i]);
+         // Normalise this level by its OWN timeframe's ATR when one was supplied.
+         const int lvi = BattleAtrSet::Index(lv[i].tf);
+         const double atr_lv = (atrs != NULL && lvi >= 0 && atrs.enabled[lvi]) ? atrs.atr[lvi] : atr;
          const bool beyond = (lv[i].kind > 0) ? (c.close > lv[i].price) : (c.close < lv[i].price);
          const bool continuation = (bi >= 0 && m_b[bi].broken && beyond);   // بعد الكسر: ليس Attack جديداً
 
-         if(!continuation && m_att.Detect(c, atr, lv[i], st, sd))
+         if(!continuation && m_att.Detect(c, atr_lv, lv[i], st, sd))
          {
             if(bi < 0) bi = Acquire(lv[i], c, out, n, ids);
             m_b[bi].attacks++;
@@ -180,7 +206,7 @@ public:
             m_b[bi].last_time = c.time;
             Emit(out, n, ids, c, lv[i], GBE_EVT_ATTACK, sd, st);
          }
-         else if(m_def.Detect(c, atr, lv[i], st, sd))
+         else if(m_def.Detect(c, atr_lv, lv[i], st, sd))
          {
             if(bi < 0) bi = Acquire(lv[i], c, out, n, ids);
             m_b[bi].defenses++;
@@ -206,7 +232,7 @@ public:
                m_b[bi].failed_breaks++;
                Emit(out, n, ids, c, lv[i], GBE_EVT_REJECTION,
                     (lv[i].kind > 0) ? GBE_SIDE_SELL : GBE_SIDE_BUY,
-                    MathAbs(c.close - lv[i].price) / atr);
+                    MathAbs(c.close - lv[i].price) / atr_lv);
             }
             m_b[bi].closes_beyond = 0;
          }
@@ -216,7 +242,7 @@ public:
             m_b[bi].broken = true;
             Emit(out, n, ids, c, lv[i], GBE_EVT_BREAK,
                  (lv[i].kind > 0) ? GBE_SIDE_BUY : GBE_SIDE_SELL,
-                 MathAbs(c.close - lv[i].price) / atr);
+                 MathAbs(c.close - lv[i].price) / atr_lv);
          }
       }
 

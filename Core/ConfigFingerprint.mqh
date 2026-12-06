@@ -77,7 +77,8 @@ ulong GBE_ConfigFingerprint(const string symbol,
                             const double tail_ratio,
                             const int    break_closes,
                             const int    expire_bars,
-                            const int    max_battles)
+                            const int    max_battles,
+                            const bool   atr_per_timeframe = false)
 {
    CFingerprint f;
    f.AddInt("logic", GBE_DETECTOR_LOGIC_VERSION);
@@ -94,6 +95,11 @@ ulong GBE_ConfigFingerprint(const string symbol,
    f.AddInt("break_closes", break_closes);
    f.AddInt("expire_bars", expire_bars);
    f.AddInt("max_battles", max_battles);
+   // CB-05 is an opt-in that changes the emitted strengths, so it MUST take part
+   // in the fingerprint (otherwise two configurations would share one event file).
+   // It is appended only when enabled: that keeps every existing default
+   // configuration byte-identical, including the 64-bit golden value.
+   if(atr_per_timeframe) f.AddInt("atr_per_tf", 1);
    return f.Value();
 }
 

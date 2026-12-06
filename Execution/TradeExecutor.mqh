@@ -225,13 +225,17 @@ private:
             e.state != GBE_TXN_ACCEPTED) continue;
          if((bar - e.bar_index) < (long)m_p.timeout_bars) continue;
 
-         bool cancelled = (e.ticket == 0);             // nothing was ever placed
-         if(!cancelled)
+         // No ticket ever existed: nothing was placed, so nothing was cancelled
+         // and nothing times out at the broker. That is NEVER_SENT, not TIMEOUT
+         // (audit CB-09). Only a confirmed cancel of a real ticket is EXPIRED.
+         if(e.ticket == 0)
          {
-            GatewayAck c;
-            c.Reset();
-            cancelled = gw.Cancel(e.ticket, c);
+            ApplyState(i, GBE_TXN_EXPIRED, GBE_EXEC_R_NEVER_SENT, 0.0, false);
+            continue;
          }
+         GatewayAck c;
+         c.Reset();
+         const bool cancelled = gw.Cancel(e.ticket, c);
          if(cancelled) ApplyState(i, GBE_TXN_EXPIRED, GBE_EXEC_R_TIMEOUT, 0.0, false);
          else          ApplyState(i, GBE_TXN_UNKNOWN, GBE_EXEC_R_UNKNOWN_OUTCOME, 0.0, false);
       }
@@ -307,6 +311,12 @@ public:
       ResetHash();
    }
 
+   // ABSOLUTE index of the bar most recently processed, in the same units the
+   // restart floor is persisted in (m_bar_base already includes the seed offset).
+   // Persist THIS value, never "Bars() - 1": Bars() restarts at 0 every session,
+   // so persisting it makes the floor regress to a bar range already used and
+   // the cross-restart guard collapses to the single remembered identity.
+   long  BarAbs()      const { return m_bar_base + (m_bars - 1); }
    long  FloorBar()    const { return m_ledger.FloorBar(); }
    int   LedgerCount() const { return m_ledger.Count(); }
    long  Partial()     const { return m_partial; }
