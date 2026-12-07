@@ -25,6 +25,24 @@ This plan adds an estimated ~2,400 lines across 9 files on top of ~9,600 that
 have never passed a test. That ratio is the single largest risk in this document
 and is discussed in §9.
 
+### Wording rule (binding, review item 6)
+
+No surface — chart, panel, CSV column, log line, or code comment — may contain
+the words **"buy"**, **"sell"**, or **"signal"** in an advisory sense, and no
+surface may state or imply a probability of future direction.
+
+Permitted: past statistics about zones, explicitly labelled as past.
+`EQ_HIGH respected 71% of 124 occurrences (2025-01-02..2026-12-05)`.
+
+Forbidden: `buy`, `sell`, `signal`, `long`, `short`, `bullish setup`,
+`probability of up`, `expected`, `forecast`, anything conditional on the future.
+
+**Enforcement:** the enum names already avoid this (`GBE_ZONE_FVG_BULL` describes
+the gap's direction as a geometric fact, not a recommendation). The test suite
+for Batch 4 and 5 includes a scanner over the format strings and CSV headers
+that fails on the forbidden tokens. This is testable without a terminal, and it
+is the kind of rule that silently rots without one.
+
 ## 1. Scope
 
 **In:** closed-bar detection of market structure, fair value gaps, order blocks,
@@ -57,6 +75,8 @@ Analysis/
   Liquidity.mqh            equal highs/lows, PDH/PDL, sessions, sweeps [pure]
   OrderflowApprox.mqh      approx delta, imbalance, absorption [pure]
   Confluence.mqh           score 0-100 from weighted factors [pure]
+  ZoneRanking.mqh          "zones of interest" top-N ranking    [pure]
+  AnalysisLedger.mqh       per-zone outcome tracking + stats    [pure core]
   AnalysisRender.mqh       chart objects, budget, panel, CSV  [impure: I/O]
   AnalysisEngine.mqh       orchestration only: owns state, calls the above
 ```
@@ -145,7 +165,13 @@ struct AnalysisZone
    ulong               id;          // monotonic per engine instance
    ENUM_GBE_ZONE_KIND  kind;
    ENUM_GBE_ZONE_STATE state;
-   ENUM_GBE_SIDE       side;        // BUY = bullish/above, SELL = bearish
+   // side uses the existing project enum ENUM_GBE_SIDE (Types.mqh).
+   // GBE_SIDE_BUY (+1)  = zone sits below price; the gap/OB formed upward
+   // GBE_SIDE_SELL (-1) = zone sits above price; the gap/OB formed downward
+   // These are the existing enum's identifiers, not advice. Renaming them would
+   // touch Types.mqh and every execution-side consumer, so they stay as-is and
+   // the renderer never prints the raw enum name.
+   ENUM_GBE_SIDE       side;
    double              low;
    double              high;
    double              strength;    // 0..100, see §3.4
@@ -155,7 +181,12 @@ struct AnalysisZone
    int                 swept_by;    // bar index of the sweep, -1 if none
    double              fill_ratio;  // FVG only: 0.0 open .. 1.0 fully filled
    bool                from_sweep;  // links this zone to a liquidity sweep
+   ENUM_GBE_SESSION    session;     // session of CREATION, not of testing
 };
+
+// Outcome is deliberately NOT a field on AnalysisZone: it is derived from the
+// zone plus the bar history (GBE_ZoneOutcome, §4.8). Storing it would let the
+// zone and its own verdict drift apart after a partial update.
 ```
 
 ### 3.3 State transitions
@@ -407,6 +438,171 @@ zones — which is what makes the test meaningful.
 - Only FRESH zones → lowest strength is evicted; equal strength → oldest.
 - Determinism: running the same input twice returns the same index.
 
+### 4.8 AnalysisLedger.mqh — zone accountability (review item 1)
+
+**Why this exists.** Without it, the 40/25/20/15 weights are numbers we invented
+and never checked. The ledger does not tune them — it only measures. A weight
+change without ledger data is a guess; with ledger data it is a decision.
+
+Every zone gets exactly one deferred outcome, assigned when it can no longer
+change. The rules:
+
+```mqh
+enum ENUM_GBE_ZONE_OUTCOME
+{
+   GBE_OUT_PENDING   = 0,   // still live, nothing decided
+   GBE_OUT_RESPECTED = 1,   // price tested the band and moved away from it
+   GBE_OUT_BROKEN    = 2,   // price closed through the far edge
+   GBE_OUT_ABANDONED = 3    // expired without being tested
+};
+```
+
+Terminal definition table — this is the contract, and every row is a test:
+
+| Kind | RESPECTED when | BROKEN when | ABANDONED when |
+|---|---|---|---|
+| FVG | price entered the gap then closed back outside it, toward the origin side | close fully beyond the far edge (fill_ratio == 1.0) | `created_bar + max_age` reached with fill_ratio == 0 |
+| OB | price entered the OB band, then closed beyond the OB's **near** edge (the reaction side) | close beyond the far edge by ≥ `ob_mitigation_atr × ATR` | aged out, never entered |
+| EQ_HIGH / EQ_LOW | the pool was tapped (swept) within the tolerance and price closed back inside | close beyond by ≥ `eq_tol_atr × ATR` | aged out untouched |
+| PDH / PDL / SESSION_* | touched and held (close back inside) | closed through | aged out untouched |
+| SWING_HIGH / SWING_LOW | touched and held | closed beyond | aged out untouched |
+
+`RESPECTED` requires the zone to have been **tested**. A zone nobody touched is
+`ABANDONED`, never `RESPECTED` — otherwise the respect rate is inflated by
+zones that never did anything, which is the single easiest way to produce a
+flattering statistic that means nothing.
+
+```mqh
+// Pure: assign a terminal outcome from the zone's own history. Returns
+// GBE_OUT_PENDING while the zone is still live.
+ENUM_GBE_ZONE_OUTCOME GBE_ZoneOutcome(const AnalysisZone &z, const int current_bar,
+                                      const double atr, const double ob_mitigation_atr);
+
+// Pure: aggregate counters over an array. No globals, no state.
+struct LedgerStats
+{
+   int    total;          // zones counted
+   int    respected;
+   int    broken;
+   int    abandoned;
+   int    pending;
+   double respect_rate;   // respected / (respected + broken), -1 when undefined
+   double break_rate;
+   void   Reset();
+   bool   Valid() const;
+};
+
+// respect_rate is -1.0 when respected+broken == 0. It is NOT 0.0 and NOT 1.0:
+// a rate over a zero denominator is undefined, and printing 0% would read as
+// "never respected" when the truth is "never tested".
+bool GBE_LedgerStats(const AnalysisZone &z[], const int n,
+                     LedgerStats &out);
+
+// Per-kind totals and per-session (creation session) breakdown. Fixed-size
+// output arrays indexed by the enum values, so a new kind cannot silently
+// land in a wrong bucket.
+bool GBE_LedgerStatsByKind(const AnalysisZone &z[], const int n,
+                           LedgerStats &out, const int kind_index);
+bool GBE_LedgerStatsBySession(const AnalysisZone &z[], const int n,
+                              LedgerStats &out, const int session_index);
+```
+
+**Tests must assert:**
+- A zone never touched, aged out → `ABANDONED`, and the aggregate
+  `respect_rate` is **-1.0** when it is the only zone (undefined, not 0%).
+- A zone entered and closed back outside → `RESPECTED`.
+- A zone closed fully through → `BROKEN`, and `fill_ratio == 1.0` for an FVG.
+- Still live and inside `max_age` → `PENDING`, excluded from all rates.
+- `respect_rate == respected / (respected + broken)` exactly, on a hand-built
+  mix of 3 respected and 1 broken → 0.75.
+- By-kind partition sums to the total (no zone counted twice, none missed).
+- By-session partition sums to the total.
+- Determinism: same input twice → identical stats.
+
+**Explicitly NOT in scope:** using these statistics to adjust the weights. The
+ledger measures; a human decides. The plan states this so that a future session
+does not "close the loop" by auto-tuning, which would make every historical
+statistic invalid the moment the weights moved.
+
+### 4.9 ZoneRanking.mqh — "zones of interest" (review item 2)
+
+A pure ranking so the dashboard answers "what matters right now" without the
+user reading a chart full of rectangles.
+
+```mqh
+struct RankedZone
+{
+   ulong  zone_id;
+   double distance_atr;   // |price - nearest zone edge| / atr, >= 0
+   double score;          // the zone's confluence score, 0..100
+   double rank_value;     // the combined value the sort uses
+   int    rank;           // 1..N, 1 = highest
+};
+
+// Returns the top `max_n` zones by the rule below. Ties are broken as specified.
+int GBE_RankZones(const AnalysisZone &z[], const int n,
+                  const double price, const double atr,
+                  const int max_n, RankedZone &out[]);
+```
+
+**The ranking rule, exactly:**
+
+```
+distance_atr = (price < z.low)  ? (z.low  - price) / atr
+             : (price > z.high) ? (price - z.high) / atr
+             : 0.0                                  // price is inside the zone
+
+rank_value   = score + proximity_bonus
+proximity_bonus = 100.0 * (1.0 - min(distance_atr / cfg.rank_max_distance_atr, 1.0))
+
+Sort descending by rank_value.
+```
+
+So a zone at zero distance gets `score + 100`, and a zone at or beyond
+`rank_max_distance_atr` gets `score + 0`. The score is the dominant term
+(0..100) and proximity is a bounded 0..100 bonus, which means a weak nearby zone
+(say 20 + 95 = 115) can outrank a strong distant one (90 + 5 = 95). That is
+deliberate: a zone 40 ATR away is not actionable today regardless of its score.
+
+**Tie-breaks, in order — exhaustive, so the output is deterministic:**
+
+1. higher `rank_value`
+2. higher `score`
+3. smaller `distance_atr`
+4. **`state` precedence:** FRESH > TOUCHED > SWEPT > MITIGATED > INVALIDATED > EXPIRED
+   (an untouched zone is still waiting; an invalidated one is history)
+5. smaller `id` (oldest wins — it has survived longer)
+
+Rule 5 makes the order **total**: `id` is unique and monotonic, so no two zones
+can tie on every criterion. Two runs over the same input return the same list in
+the same order.
+
+**Excluded from ranking:** zones with `state == EXPIRED` or `INVALIDATED` are
+never returned, even if `max_n` exceeds the number of live zones. Ranking a dead
+zone as "of interest" would be the one thing this feature must not do.
+
+**Tests must assert:**
+- `atr <= 0` → returns 0 (cannot rank without a scale; refuses rather than
+  dividing by zero).
+- Empty input → 0.
+- Price inside zone A, zone B 10 ATR away with a higher score and
+  `rank_max_distance_atr = 5` → A ranks first (proximity bonus saturates).
+- Exact tie on `rank_value` and `score` → smaller `distance_atr` wins.
+- Exact tie on all three → FRESH beats TOUCHED beats SWEPT.
+- Exact tie on everything → smaller `id` wins, and the same input twice returns
+  identical output.
+- EXPIRED and INVALIDATED zones are absent from the result even when there is
+  room.
+- `max_n` larger than the live count returns only the live count.
+- `distance_atr` is 0.0 when price is inside the band, and exactly
+  `(price - high)/atr` when above.
+
+**Dashboard row per ranked zone (Batch 4):**
+`#1 FVG_BULL 2412.30-2414.80  d=0.4ATR  score=82  FRESH  kind-respect=71% (n=124)`
+
+The `kind-respect` figure comes from the ledger and is labelled as a past
+statistic over a stated sample size. No forward-looking statement accompanies it.
+
 ## 5. Rendering layer
 
 Impure by design, isolated in `AnalysisRender.mqh`.
@@ -422,11 +618,40 @@ Impure by design, isolated in `AnalysisRender.mqh`.
 - **Strategy tester:** rendering is skipped entirely when
   `MQLInfoInteger(MQL_TESTER)` is true. The panel and alerts too. CSV still works
   (it is a file, and tester runs are where CSV export is most useful).
-- **Panel:** a single `OBJ_LABEL` block with counts by kind, state, and
-  `delta=APPROX`.
+- **Panel:** a single `OBJ_LABEL` block. Four regions, top to bottom:
+
+  1. **Header** - symbol, primary TF, analysis fingerprint, zone counts by
+     state. Carries `delta=APPROX` (Phase 2) once orderflow exists.
+  2. **Zones of interest** - the top N from `GBE_RankZones` (default 5), one row
+     each:
+     `#1 FVG_BULL 2412.30-2414.80 d=0.4ATR score=82 FRESH respect=71% (n=124)`
+  3. **Multi-timeframe structure row** (review item 5):
+
+     ```
+     structure  M15:UP  H1:UP  H4:DOWN  D1:NONE
+     ```
+
+     Computed with `GBE_TrendFromSwings` on each timeframe's frame from
+     `CMarketData::Frame(tf)`. D1 is included when its frame is ready -
+     `CMarketData` already loads D1, so it costs one extra call, not an extra
+     data path. A timeframe that is not ready prints `-`, never a guess.
+     This row **describes current structure**; it is not a prediction, which is
+     why the label is literally `structure`.
+  4. **Ledger summary** - total zones, respected/broken/abandoned, overall
+     respect rate with its sample size, per-session breakdown. Labelled
+     `past statistics, n=<count>` per the wording rule in §0.
+
+  Rows beyond `cfg.panel_max_rows` are cut with `+<k> more` rather than
+  silently dropped.
 - **Alerts:** `Alert()` on a *state transition into a high-confluence zone*
   (default score ≥ 75), rate-limited to once per bar per zone. Not on every
-  recompute.
+  recompute. The alert text names the zone and its past respect rate; it states
+  no direction and no probability (§0 wording rule).
+- **CSV:** one row per zone at the moment its outcome becomes terminal, plus a
+  summary row per run. Columns:
+  `id,kind,state,outcome,side,low,high,strength,touches,created_time,session,fill_ratio,from_sweep`.
+  Header only — no advisory words (§0). A second `_stats` file carries the ledger
+  aggregates and their sample sizes.
 
 ## 6. Config and fingerprint
 
@@ -445,6 +670,9 @@ struct AnalysisConfig
    int    asia_start_min, london_start_min, ny_start_min;
    int    max_objects;
    int    max_zones;                   // hard cap on live zones (review item C)
+   int    rank_top_n;                  // zones of interest to rank (5)
+   double rank_max_distance_atr;       // distance at which proximity bonus hits 0
+   int    panel_max_rows;              // panel truncation budget
    double ob_mitigation_atr;           // mitigation tolerance (review item B)
    int    server_offset_override;      // minutes; -841 sentinel = use runtime
    double alert_min_score;
@@ -474,14 +702,17 @@ during review:
 
 ```
 logic version, tf_mode, swing_k, max_age_bars, fvg_fill_tol, eq_tol_atr,
-impulse_atr_ref, ob_lookback, ob_mitigation_atr, max_zones, max_objects,
+impulse_atr_ref, ob_lookback, ob_mitigation_atr, max_zones, max_objects, rank_top_n, rank_max_distance_atr, panel_max_rows,
 server_offset_override, asia/london/ny start minutes,
 weights.impulse, weights.htf, weights.freshness, weights.sweep
 ```
 
 `ob_mitigation_atr` and `max_zones` are included deliberately: changing either
 changes which zones exist and when they die, so two runs that differ only there
-must not share a fingerprint.
+must not share a fingerprint. `rank_top_n`, `rank_max_distance_atr` and
+`panel_max_rows` are included because they change what the analysis *reports*,
+and a report that silently changes ranking under the same fingerprint is not
+reproducible.
 
 ## 7. Phase 1 vs Phase 2
 
@@ -498,11 +729,18 @@ pure module. A `Presets/analysis_only.set` with execution disabled.
 
 Only then does Phase 2 start. Steps 2–4 cannot happen in this environment.
 
+**Batch 5 (added after review)** - `AnalysisLedger` and `ZoneRanking`, with
+their tests. They are listed separately from the batches above because they
+depend on zones existing, and because their value is measurement rather than
+detection. `ZoneRanking` can land with Batch 4 (the panel needs it); the ledger
+needs the bar history that Batch 3's liquidity scan already walks.
+
 **Phase 2** — after Phase 1 is compiled and its tests pass:
 `OrderflowApprox`, `Confluence`, dashboard panel, alerts, CSV.
 
 The instruction of record: *"In Phase 2, first write a small probe script to test
-what tick flags (buy/sell) this broker actually provides on XAUUSD, then decide."*
+what tick flags (the broker's aggressor-side flags) this broker actually
+provides on XAUUSD, then decide."*
 That probe script (`Tools/ProbeTickFlags.mq5`) is a Phase 2 deliverable and is
 the gate on whether `CopyTicks` ever enters the codebase.
 
