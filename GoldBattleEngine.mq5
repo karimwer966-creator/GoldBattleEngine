@@ -28,6 +28,7 @@
 #include "Execution/RealGateway.mqh"
 #include "Execution/TradeExecutor.mqh"
 #include "Execution/ExecState.mqh"
+#include "Execution/ExecRecovery.mqh"
 
 // سعة مصفوفة أحداث الشمعة الواحدة. الحد الأقصى النظري من المتتبّع:
 // 3 أحداث لكل مستوى (Attack/Defense + EVICTED + Break/Rejection) × (GBE_NTF*2) مستوى
@@ -134,7 +135,8 @@ enum ENUM_GBE_TESTSIG
 
 input bool               InpExecEnabled         = false;   // تشغيل التنفيذ (يحتاج InpRiskEnabled)
 input int                InpExecMaxOpen         = 0;       // أقصى ما تفتحه البوابة (0 = غير مهيّأ ⇒ رفض)
-input int                InpExecTimeoutBars     = 0;       // مهلة العملية بالشموع (0 = غير مهيّأ ⇒ رفض)
+input int                InpExecCloseConfirmBars = 0;      // نافذة تأكيد الإغلاق بالشموع (0 = مثل مهلة الصفقة ×1)
+input int                InpExecTimeoutBars     = 12;      // مهلة الصفقة المفتوحة بالشموع (12 = افتراضي الإنتاج، 0 = غير مهيّأ ⇒ رفض)
 input int                InpExecDedupBars       = 0;       // نافذة منع تكرار النية (0 = مطفأة)
 input bool               InpExecKillSwitch      = false;   // مفتاح إيقاف: يرفض كل شيء أولاً
 input bool               InpExecReleaseLock     = false;   // قفل الإفراج (true فقط لاختبار تجريبي صريح)
@@ -165,6 +167,12 @@ CStoryEngine              g_story;
 CDecisionEngine           g_decision;
 CRiskManager              g_risk;
 CRiskAdapter              g_risk_adapter;
+// 4b: set only once init has fully succeeded. MQL5 calls OnDeinit even after a
+// failed OnInit, so without this a refused start would overwrite a good state
+// file with a fresh unseeded one -- destroying the very floor that protects the
+// next restart.
+bool                      g_init_complete = false;
+
 CDryRunGateway            g_gw_mock;     // البوابة الوحيدة المستخدمة في هذه النسخة
 CRealGateway              g_gw_real;     // كاملة ومقفلة
 CTradeExecutor            g_exec;
@@ -909,6 +917,7 @@ string ExecReasonName(const int r)
       case GBE_EXEC_R_REGISTRY_FULL:           return "REGISTRY_FULL";
       case GBE_EXEC_R_RECOVERY_NOT_SUPPORTED:  return "RECOVERY_NOT_SUPPORTED";
       case GBE_EXEC_R_NEVER_SENT:              return "NEVER_SENT";
+      case GBE_EXEC_R_ORPHAN_BLOCKED:          return "ORPHAN_BLOCKED";
    }
    return "?";
 }
@@ -1009,6 +1018,7 @@ void FillExecParams(ExecParams &p)
    p.gateway         = GBE_GW_DRYRUN;      // يُستبدل بعد اختيار البوابة
    p.max_open        = InpExecMaxOpen;
    p.timeout_bars    = InpExecTimeoutBars;
+   p.close_confirm_bars = InpExecCloseConfirmBars;
    p.dedup_bars      = InpExecDedupBars;
    p.kill_switch     = InpExecKillSwitch;
    p.allow_real_send = InpExecAllowRealSend;
@@ -1603,7 +1613,8 @@ int OnInit()
          long  lb = -1;
          ulong id = 0;
          ulong fp = 0;
-         if(g_exec_state.Load(lb, id, fp))
+         ExecStateSlot restored[];
+         if(g_exec_state.Load(lb, id, fp, restored))
          {
             if(CExecStateStore::MatchesConfig(lb, fp, g_fp_exec))
             {
@@ -1611,6 +1622,124 @@ int OnInit()
                restart_state_valid = true;
                PrintFormat("[EXEC] restart state loaded | floor bar=%I64d | identity=%s | exec config=%s",
                            lb, GBE_Hex64(id), GBE_Hex64(fp));
+
+               // 4b-2: broker-truth reconciliation.
+               //
+               // The decision logic is PURE and lives in ExecRecovery.mqh, so it is
+               // testable without a terminal. This block only builds the snapshot
+               // and acts on the verdicts.
+               BrokerPosition bsnap[];
+               ArrayResize(bsnap, 0);
+               if(g_exec_real)
+               {
+                  const int total = PositionsTotal();
+                  for(int pi = 0; pi < total; pi++)
+                  {
+                     const ulong ptk = PositionGetTicket(pi);
+                     if(ptk == 0) continue;
+                     if(!PositionSelectByTicket(ptk)) continue;
+                     BrokerPosition bp;
+                     bp.Reset();
+                     bp.ticket    = ptk;
+                     bp.direction = (PositionGetInteger(POSITION_TYPE) == (long)POSITION_TYPE_BUY) ? (int)GBE_BUY : (int)GBE_SELL;
+                     bp.sl        = PositionGetDouble(POSITION_SL);
+                     bp.tp        = PositionGetDouble(POSITION_TP);
+                     bp.volume    = PositionGetDouble(POSITION_VOLUME);
+                     bp.magic     = (ulong)PositionGetInteger(POSITION_MAGIC);
+                     bp.symbol    = PositionGetString(POSITION_SYMBOL);
+                     // B1: the broker reports POSITION_TIME, not a bar index. The
+                     // timeout is measured in bars, so without this every
+                     // recovered position was un-ageable and could never expire.
+                     const datetime pos_time = (datetime)PositionGetInteger(POSITION_TIME);
+                     const datetime now_ts   = TimeCurrent();
+                     int shift = -1;
+                     if(pos_time > 0 && pos_time <= now_ts)
+                        shift = iBarShift(_Symbol, PERIOD_M5, pos_time, false);
+                     bp.open_bar      = GBE_ComputeOpenBar(pos_time, now_ts, shift, g_bars_done);
+                     bp.anchor_source = (int)GBE_AnchorSourceOf(pos_time, now_ts, shift);
+                     const int bn = ArraySize(bsnap);
+                     ArrayResize(bsnap, bn + 1);
+                     bsnap[bn] = bp;
+                  }
+               }
+               else
+               {
+                  // Dryrun has no broker: the persisted file is the truth, so the
+                  // snapshot is built from it. This keeps ONE reconciliation path.
+                  for(int i = 0; i < ArraySize(restored); i++)
+                  {
+                     if(restored[i].ticket == 0) continue;
+                     BrokerPosition bp;
+                     bp.Reset();
+                     bp.ticket    = restored[i].ticket;
+                     bp.direction = restored[i].direction;
+                     bp.sl        = restored[i].sl;
+                     bp.tp        = restored[i].tp;
+                     bp.volume    = 0.0;
+                     bp.magic     = GBE_EXEC_MAGIC_SIM;
+                     bp.symbol    = _Symbol;
+                     bp.open_bar  = restored[i].open_bar;
+                     const int bn = ArraySize(bsnap);
+                     ArrayResize(bsnap, bn + 1);
+                     bsnap[bn] = bp;
+                  }
+               }
+
+               // Set F: the tickets the state file believes are open.
+               // B2 (Option A): there is no in-flight set. It is not persisted, so
+               // it would always be empty here, and the two "stale in flight"
+               // verdicts could never fire. A position that survives a restart is
+               // already covered by KEEP/ADOPT (broker has it) or GHOST (it does not).
+               ulong fset[];
+               ArrayResize(fset, ArraySize(restored));
+               for(int i = 0; i < ArraySize(restored); i++) fset[i] = restored[i].ticket;
+
+               const ReconResult rec = GBE_Reconcile(
+                  g_exec_real ? (ulong)InpExecMagic : GBE_EXEC_MAGIC_SIM,
+                  _Symbol, bsnap, fset, ArraySize(fset), lb);
+
+               for(int i = 0; i < ArraySize(rec.items); i++)
+               {
+                  switch(rec.items[i].verdict)
+                  {
+                     case GBE_RECON_ORPHAN:
+                        PrintFormat("[DEAL] orphan_no_protection | ticket=%I64u | a broker position on our magic/symbol has no SL/TP: not adopted, all new intents refused until it is closed by a human",
+                                    rec.items[i].ticket);
+                        break;
+                     case GBE_RECON_GHOST:
+                        PrintFormat("[DEAL] ghost_dropped | ticket=%I64u | the state file listed it but the broker does not hold it: removed from the books, no close line",
+                                    rec.items[i].ticket);
+                        break;
+                     case GBE_RECON_FOREIGN:
+                        PrintFormat("[DEAL] foreign_magic_warning | ticket=%I64u | not our magic/symbol: never adopted, never touched",
+                                    rec.items[i].ticket);
+                        break;
+                     case GBE_RECON_ADOPT:
+                        // B1: the anchor and its provenance are logged, so a
+                        // reader can tell a measured bar from a fallback and see
+                        // how many bars of age the position already carries.
+                        PrintFormat("[DEAL] orphan_adopt | ticket=%I64u | open_bar=%I64d | source=%s | age_bars=%I64d | direction=%s sl=%.5f tp=%.5f | adopted with protection taken FROM THE BROKER",
+                                    rec.items[i].ticket, rec.items[i].open_bar,
+                                    GBE_AnchorSourceName((ENUM_GBE_ANCHOR_SOURCE)rec.items[i].anchor_source),
+                                    g_bars_done - rec.items[i].open_bar,
+                                    DecName((ENUM_GBE_DECISION)rec.items[i].direction),
+                                    rec.items[i].sl, rec.items[i].tp);
+                        // The anchor from the reconciliation, not from the file:
+                        // the broker-derived bar is the one the timeout must use.
+                        if(!g_exec_real)
+                           g_gw_mock.RestoreOpen(rec.items[i].ticket, rec.items[i].direction,
+                                                 rec.items[i].sl, rec.items[i].tp, 0.0,
+                                                 rec.items[i].open_bar);
+                        break;
+                  }
+               }
+
+               g_exec.SetOrphanBlocking(rec.orphan_blocking);
+               PrintFormat("[EXEC] restart reconcile | kept=%d adopted=%d orphan_no_protection=%d ghost_dropped=%d foreign=%d | open=%d | orphan_blocking=%s | floor_bar=%I64d",
+                           rec.kept, rec.adopted, rec.orphans, rec.ghosts, rec.foreign,
+                           GBE_ReconOpenCount(rec),
+                           rec.orphan_blocking ? "ON (new intents refused)" : "off",
+                           rec.floor_bar);
             }
             else
             {
@@ -1727,6 +1856,18 @@ int OnInit()
                   InpExecDemoOnly ? "yes" : "no", InpExecKillSwitch ? "ON" : "off",
                   g_xp.max_open, g_xp.timeout_bars, g_xp.dedup_bars, GBE_Hex64(g_fp_exec));
 
+   // P1/C3: the timeout has exactly ONE source. This line states the value and
+   // where it came from, so a log can never again leave the effective timeout
+   // ambiguous between the input default, the .set file and the code.
+   PrintFormat("[EXEC] timeout_bars=%d (source=InpExecTimeoutBars, production default=%d) | applies to: unfilled orders (Cancel/EXPIRED) and filled positions (CLOSED_BY_TIMEOUT)",
+               g_xp.timeout_bars, 12);
+   // A2: the close-confirm window, with its source named, so the number in a log
+   // can never again be an unmeasured constant.
+   PrintFormat("[EXEC] close_confirm_bars=%d (source=%s, resolved=%d)",
+               InpExecCloseConfirmBars,
+               (InpExecCloseConfirmBars > 0) ? "InpExecCloseConfirmBars" : "InpExecTimeoutBars (x1)",
+               g_xp.CloseConfirmBars());
+
    // سطران جديدان: مجموعتا [INIT] و[SAFETY] (مفردات أسباب الرفض المسماة).
    PrintFormat("[INIT] v1.20 phase 7 | symbol=%s digits=%d point=%.5f | timeframes=D1,H4,H1,M15,M5 (top-down) | ATR(%d) seeded=%s | layers: detect=%s control=%s story=%s decision=%s risk=%s exec=%s(%s) | caps: journal=%d registry=%d deals=%d | config=%s",
                _Symbol,
@@ -1746,6 +1887,7 @@ int OnInit()
    PrintFormat("[SAFETY] refusal vocabulary | order-level (GBE_EXEC_R_* named in [EXEC] lines): DISABLED, NO_APPROVAL, NOT_CONFIGURED, BAD_INTENT, GATEWAY_REFUSED, GATEWAY_NOT_IMPLEMENTED, GATEWAY_MISMATCH, MAX_OPEN, DUPLICATE_INTENT, ID_EXHAUSTED, TIMEOUT, KILL_SWITCH, REAL_SEND_LOCKED, TRADE_NOT_ALLOWED, NOT_DEMO, SYMBOL_TRADE_DISABLED, UNKNOWN_OUTCOME, IDENTITY_REPLAY, PREFLIGHT_FAILED, REGISTRY_FULL, RECOVERY_NOT_SUPPORTED | situation-level ([DATA]/[DEAL]/[RISK] lines): INVALID_MARKET_DATA, INSUFFICIENT_HISTORY, UNMATCHED_DEAL, DAILY_LOSS_UNKNOWN | REAL account: BLOCKED (no input can authorize a real send) | account demo=%s | release lock=%s",
                ((AccountInfoInteger(ACCOUNT_TRADE_MODE) == (long)ACCOUNT_TRADE_MODE_DEMO) ? "yes" : "no"),
                InpExecReleaseLock ? "ON" : "OFF");
+   g_init_complete = true;      // only now may OnDeinit overwrite the state file
    return INIT_SUCCEEDED;
 }
 
@@ -1947,8 +2089,28 @@ void OnTick()
                   g_store_exec_block_noted = true;
                }
             }
-            if(g_exec_real) g_exec.OnBar(rr_dec, g_gw_real, g_sym_hash);
-            else            g_exec.OnBar(rr_dec, g_gw_mock, g_sym_hash);
+            // Phase 3: the close loop needs the bar's executable quote. A BUY is
+            // judged on the bid and a SELL on the ask (see GBE_LevelHit), so both
+            // are passed and neither is derived from close[].
+            // Phase 3: the close loop needs an executable quote. The risk block
+            // above has its own bid/ask, but they are scoped to that block and
+            // are only fetched when a spread/margin gate is configured -- so they
+            // are NOT reused here. This is the terminal's current quote at the
+            // moment the new bar opens, which is the price the previous bar's
+            // positions would actually be closed at.
+            //
+            // An unusable quote becomes 0/0 on purpose: GBE_LevelHit then closes
+            // nothing rather than guessing, and only the bar-based timeout can
+            // still act. Never derive a close price from close[] instead.
+            double exec_bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+            double exec_ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+            if(!(exec_bid > 0.0) || !(exec_ask > 0.0) || exec_ask < exec_bid)
+            {
+               exec_bid = 0.0;
+               exec_ask = 0.0;
+            }
+            if(g_exec_real) g_exec.OnBar(rr_dec, g_gw_real, g_sym_hash, exec_bid, exec_ask);
+            else            g_exec.OnBar(rr_dec, g_gw_mock, g_sym_hash, exec_bid, exec_ask);
             if(InpExecLogEveryBar)
                PrintFormat("[EXEC] bar=%s reason=%s intents=%I64d filled=%I64d rejected=%I64d open=%d",
                            TimeToString(r.time, TIME_DATE|TIME_MINUTES), ExecReasonName(g_exec.LastReason()),
@@ -2105,9 +2267,32 @@ void OnDeinit(const int reason)
       for(int reason = 0; reason < GBE_RISK_MAX_REASONS; reason++)
          PrintFormat("[RISK] reason_count | reason=%s count=%I64d",
                      RiskReasonName(reason), g_risk.ReasonCount(reason));
+
+      // F-01 / G4: the four buckets, with the invariant stated as a verdict on
+      // the same line so a reader cannot mistake a mismatch for a rounding
+      // difference. bars = approved + the four buckets, or sum_matches=NO.
+      const long bucket_sum = g_risk.RefusalsGenuine() + g_risk.UpstreamSilence()
+                            + g_risk.RequestInvalid()  + g_risk.EnvUnknown();
+      PrintFormat("[RISK] buckets | refusals_genuine=%I64d | upstream_silence=%I64d | request_invalid=%I64d | env_unknown=%I64d | total_bars=%I64d | approved=%I64d | sum_matches=%s | double_count=%I64d",
+                  g_risk.RefusalsGenuine(), g_risk.UpstreamSilence(),
+                  g_risk.RequestInvalid(), g_risk.EnvUnknown(),
+                  g_risk.Bars(), g_risk.Approved(),
+                  (bucket_sum + g_risk.Approved() == g_risk.Bars() &&
+                   g_risk.DoubleCount() == 0) ? "YES" : "NO",
+                  g_risk.DoubleCount());
    }
    if(g_exec_on)
    {
+      // Phase 3 / G1 / G2: the close-path verdict on one line.
+      {
+         const int still_open = g_exec_real ? g_gw_real.OpenCount() : g_gw_mock.OpenCount();
+         PrintFormat("[EXEC] closes | opened_filled=%I64d | closed=%I64d (sl=%I64d tp=%I64d timeout=%I64d) | close_failed=%I64d | still_open=%d | no_dangling=%s | timeout_bars=%d",
+                     g_exec.Filled(), g_exec.Closed(),
+                     g_exec.ClosedBySl(), g_exec.ClosedByTp(), g_exec.ClosedByTimeout(),
+                     g_exec.CloseFailed(), still_open,
+                     (still_open == 0) ? "YES" : "NO",
+                     g_xp.timeout_bars);
+      }
       Transaction tx;
       tx.Reset();
       const bool has = g_exec.JournalAt(0, tx);
@@ -2133,15 +2318,43 @@ void OnDeinit(const int reason)
          PrintFormat("[EXEC] reason_count | reason=%s count=%I64d",
                      ExecReasonName(reason), g_exec.ReasonCount(reason));
    }
-   if(g_exec_on && InpExecPersistState)
+   if(g_exec_on && InpExecPersistState && g_init_complete)
    {
       Transaction tx;
       tx.Reset();
       const bool has = g_exec.JournalAt(0, tx);
       const long lb = g_exec.BarAbs();          // absolute bar, not Bars()-1 (session-local)
       const ulong id = has ? tx.identity : (ulong)0;
-      if(g_exec_state.Save(lb, id, g_fp_exec))
-         PrintFormat("[EXEC] restart state saved | floor bar=%I64d | identity=%s | file=%s", lb, GBE_Hex64(id), InpExecStateFile);
+
+      // 4a: persist every position that is still OPEN. Closed ones are dropped
+      // rather than stored with a marker, so a stale file cannot resurrect a
+      // finished trade.
+      ExecStateSlot slots[];
+      ArrayResize(slots, 0);
+      int slot_n = 0;
+      if(g_exec_on)
+      {
+         CGBE_Gateway *gw = g_exec_real ? (CGBE_Gateway*)&g_gw_real : (CGBE_Gateway*)&g_gw_mock;
+         ulong live[];
+         const int ln = gw.OpenTickets(live, GBE_EXEC_STATE_SLOT_CAP);
+         for(int i = 0; i < ln; i++)
+         {
+            int d = 0; double sl = 0.0, tp = 0.0, px = 0.0; long ob = -1;
+            if(!gw.OpenPositionOf(live[i], d, sl, tp, px, ob)) continue;
+            ArrayResize(slots, slot_n + 1);
+            slots[slot_n].Reset();
+            slots[slot_n].ticket    = live[i];
+            slots[slot_n].gw_kind   = g_exec_real ? GBE_GW_REAL : GBE_GW_DRYRUN;
+            slots[slot_n].direction = d;
+            slots[slot_n].sl        = sl;
+            slots[slot_n].tp        = tp;
+            slots[slot_n].open_bar  = ob;
+            slots[slot_n].state     = (int)GBE_SIM_OPEN;
+            slot_n++;
+         }
+      }
+      if(g_exec_state.Save(lb, id, g_fp_exec, slots, slot_n))
+         PrintFormat("[EXEC] restart state saved | floor bar=%I64d | identity=%s | open_positions=%d | file=%s", lb, GBE_Hex64(id), slot_n, InpExecStateFile);
       else
          PrintFormat("[EXEC] restart state NOT saved (file=%s, err=%d)", InpExecStateFile, GetLastError());
    }

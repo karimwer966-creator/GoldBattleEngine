@@ -30,7 +30,31 @@
 // Exact allow-list based on the owner's stated target server. Unknown IC Markets
 // demo servers remain blocked until separately verified and explicitly added.
 #define GBE_REQUIRED_DEMO_SERVER "ICMarketsSC-Demo"
+// Phase 4b: flipped to true ONLY after the reconciliation existed, after R1..R9
+// were written, and as the LAST change of the phase. This gate was the last
+// barrier between the EA and real money, so the order matters more than the
+// value: the flag does not unlock capability, it acknowledges capability that is
+// already present and tested.
+//
+// What it now relies on (all in Execution/ExecRecovery.mqh + GoldBattleEngine.mqh
+// OnInit): a snapshot of broker positions, reconciliation against the persisted
+// set, orphan adoption ONLY when SL/TP exist, and an outright trading block
+// (GBE_EXEC_R_ORPHAN_BLOCKED) for any unprotected position on our magic.
+//
+// It still does NOT mean live recovery is proven: nothing here has been executed
+// against a broker. See docs/PHASE_LOG.md.
+//
+// REVERTED TO false — Phase 6 (see docs/PHASE_LOG.md). Phase 5's B3 warning made
+// this revert conditional on Phase 6 being unable to execute, and Phase 6 could
+// not: no MQL5 toolchain, and no network route to obtain one. The recovery path
+// above is therefore capability that exists in source and has never run. Flipping
+// this back to true requires the Phase 6 execution gate, not another review.
 #define GBE_REAL_RECOVERY_SUPPORTED false
+
+// The one magic every production trade and every recovery decision assumes.
+// Kept as a named constant so the preset, Preflight and reconciliation cannot
+// drift apart: a wrong magic here is how one instance adopts another's trades.
+#define GBE_REQUIRED_MAGIC     20261201UL
 
 class CRealGateway : public CGBE_Gateway
 {
@@ -121,6 +145,130 @@ public:
    // This gateway only sends market deals, so there is no pending order to
    // recall. A cancel is refused and the executor records an UNKNOWN outcome
    // instead of assuming the order is gone.
+   // 3d: close a live position by an opposite market order.
+   //
+   // Every gate Send() would apply is applied first by calling Preflight(): the
+   // release lock, the owner send switch, demo-only, the exact-symbol allow
+   // list, magic, and RECOVERY_NOT_SUPPORTED. A close is an order like any other
+   // and must not be a side door around them.
+   //
+   // It refuses to act on a ticket it cannot positively identify as this EA's
+   // own position: an unknown ticket is not closed "just in case".
+   virtual bool ClosePosition(const ulong ticket, const ENUM_GBE_CLOSE_REASON why,
+                              GatewayAck &ack)
+   {
+      ack.Reset();
+      if(ticket == 0)                 { ack.reason = GBE_EXEC_R_BAD_INTENT; return false; }
+      if(why == GBE_CLOSE_NONE)       { ack.reason = GBE_EXEC_R_BAD_INTENT; return false; }
+
+      string detail;
+      const int pre = Preflight(detail);
+      if(pre != GBE_EXEC_R_OK)
+      {
+         Note(detail, pre);
+         ack.reason = pre;
+         return false;
+      }
+
+      if(!PositionSelectByTicket(ticket))
+      {
+         ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;      // not a live position: nothing to close
+         return false;
+      }
+      if(PositionGetString(POSITION_SYMBOL) != m_symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC) != m_magic)
+      {
+         ack.reason = GBE_EXEC_R_GATEWAY_REFUSED;      // not ours: never touch it
+         return false;
+      }
+
+      const long ptype = PositionGetInteger(POSITION_TYPE);
+      const double vol = PositionGetDouble(POSITION_VOLUME);
+      // Closing means trading the OPPOSITE side: a long is closed by a sell.
+      const bool closing_long = (ptype == (long)POSITION_TYPE_BUY);
+      const bool  want_long   = !closing_long;
+      if(vol <= 0.0)                  { ack.reason = GBE_EXEC_R_BAD_INTENT; return false; }
+
+      MqlTradeRequest  req;
+      MqlTradeResult   res;
+      ZeroMemory(req);
+      ZeroMemory(res);
+      req.action       = TRADE_ACTION_DEAL;
+      req.symbol       = m_symbol;
+      req.volume       = vol;
+      req.type         = want_long ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+      req.position     = ticket;
+      req.magic        = m_magic;
+      req.deviation    = m_deviation_pts;
+      req.type_filling = FillingOf();
+      req.comment      = StringFormat("gbe close %s", GBE_CloseReasonName(why));
+      const double px  = want_long ? SymbolInfoDouble(m_symbol, SYMBOL_ASK)
+                                   : SymbolInfoDouble(m_symbol, SYMBOL_BID);
+      if(!(px > 0.0))                 { ack.reason = GBE_EXEC_R_UNKNOWN_OUTCOME; return false; }
+      req.price = px;
+
+      if(!OrderSend(req, res))
+      {
+         ack.code   = (int)res.retcode;
+         ack.reason = (res.retcode == TRADE_RETCODE_DONE ||
+                       res.retcode == TRADE_RETCODE_PLACED)
+                      ? GBE_EXEC_R_GATEWAY_REFUSED : GBE_EXEC_R_UNKNOWN_OUTCOME;
+         Note(StringFormat("close refused retcode=%u", res.retcode), ack.reason);
+         return false;
+      }
+      if(res.retcode != TRADE_RETCODE_DONE && res.retcode != TRADE_RETCODE_PLACED)
+      {
+         ack.code   = (int)res.retcode;
+         ack.reason = GBE_EXEC_R_UNKNOWN_OUTCOME;
+         Note(StringFormat("close retcode=%u treated as unknown, not retried", res.retcode),
+              ack.reason);
+         return false;
+      }
+      ack.ok         = true;
+      ack.code       = (int)res.retcode;
+      ack.ticket     = ticket;                 // the POSITION is what was closed
+      ack.fill_price = (res.price > 0.0) ? res.price : px;
+      PrintFormat("[DEAL] close_sent | ticket=%I64u | reason=%s | retcode=%u | volume=%.2f | confirmed by OnTradeTransaction, not by this line",
+                  ticket, GBE_CloseReasonName(why), res.retcode, vol);
+      return true;
+   }
+
+   // Read-only view of a live position this EA owns, for the executor's loop.
+   virtual bool OpenPositionOf(const ulong ticket, int &direction, double &sl,
+                               double &tp, double &price, long &bar_index) const
+   {
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) return false;
+      if(PositionGetString(POSITION_SYMBOL) != m_symbol) return false;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != m_magic) return false;
+      direction = (PositionGetInteger(POSITION_TYPE) == (long)POSITION_TYPE_BUY) ? (int)GBE_BUY : (int)GBE_SELL;
+      sl        = PositionGetDouble(POSITION_SL);
+      tp        = PositionGetDouble(POSITION_TP);
+      price     = PositionGetDouble(POSITION_PRICE_OPEN);
+      bar_index = -1;                          // a broker position has no executor bar
+      return true;
+   }
+
+   // Live positions this EA owns. The broker is the source of truth here, so the
+   // loop survives a restart without any local state.
+   int OpenTickets(ulong &out[], const int max_n) const
+   {
+      ArrayResize(out, 0);
+      if(max_n <= 0 || m_magic == 0) return 0;
+      const int total = PositionsTotal();
+      int n = 0;
+      for(int i = 0; i < total && n < max_n; i++)
+      {
+         const ulong tk = PositionGetTicket(i);
+         if(tk == 0) continue;
+         if(!PositionSelectByTicket(tk)) continue;
+         if(PositionGetString(POSITION_SYMBOL) != m_symbol) continue;
+         if((ulong)PositionGetInteger(POSITION_MAGIC) != m_magic) continue;
+         ArrayResize(out, n + 1);
+         out[n++] = tk;
+      }
+      return n;
+   }
+
    virtual bool Cancel(const ulong ticket, GatewayAck &ack)
    {
       ack.Reset();
@@ -158,7 +306,24 @@ public:
          detail = "only the exact XAUUSD symbol is allow-listed for DEMO execution";
          return GBE_EXEC_R_SYMBOL_TRADE_DISABLED;
       }
-      if(m_magic == 0)    { detail = "magic is 0";             return GBE_EXEC_R_NOT_CONFIGURED; }
+      // Phase 5 / Q19: an EXACT magic is required, not merely a non-zero one.
+      //
+      // Previously only magic==0 was refused. A magic of 20261202 (a typo, or a
+      // second EA instance) passed every gate, and reconciliation would then
+      // treat that instance's positions as its own -- adopting, and later
+      // closing, trades belonging to a different run of the same account.
+      // GBE_REQUIRED_MAGIC is the single number the whole recovery path assumes.
+      if(m_magic == 0)
+      {
+         detail = "magic is 0 (not configured)";
+         return GBE_EXEC_R_NOT_CONFIGURED;
+      }
+      if(m_magic != GBE_REQUIRED_MAGIC)
+      {
+         detail = StringFormat("magic %I64u is not the required production magic %I64u; recovery would adopt another instance's positions",
+                               m_magic, GBE_REQUIRED_MAGIC);
+         return GBE_EXEC_R_BAD_INTENT;
+      }
       if(!GBE_REAL_RECOVERY_SUPPORTED)
       {
          detail = "RECOVERY_NOT_SUPPORTED: live order/deal state is not persisted or reconciled after restart";

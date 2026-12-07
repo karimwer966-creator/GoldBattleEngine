@@ -1,0 +1,120 @@
+; =====================================================================
+; ##########  HARD WARNING — READ BEFORE LOADING  ##########
+;
+; THIS PRESET HAS NEVER BEEN COMPILED OR EXECUTED.
+; LOADING IT ON A REAL ACCOUNT IS UNTESTED.
+; GBE_REAL_RECOVERY_SUPPORTED is FALSE as of Phase 6.
+; This preset is a description of intent, not a production configuration.
+;
+; THIS PRESET RUNS ON DEMO, EXECUTION IN DRY-RUN MODE ONLY.
+;   InpExecDemoOnly=true        -> refused if false, at OnInit :1298
+;   InpExecAllowRealSend=false  \
+;   InpExecReleaseLock=false    /  -> real_demo_requested=false, so the
+;                                   :1322 identity block is not entered
+;                                   and g_exec_real=false (:1551)
+; Real send is blocked by the EA at :1298 and, for any real send attempt,
+; by the gateway NOT_DEMO gate at RealGateway :302.
+; This is the ONLY configuration that can initialize in this build.
+; Real-money trading requires Phase 7A with a toolchain and CG-5 evidence.
+;
+; WHY BOTH SWITCHES ARE ALSO OFF, AND NOT JUST demo_only.
+; Phase 7B was told to change only InpExecDemoOnly. That is not sufficient, and
+; changing it alone would have produced another dead document:
+;     real_demo_requested = InpExecEnabled && Mode==AUTO && ReleaseLock && AllowRealSend;  (:1320)
+; With the old values (both true) that expression is TRUE, so init enters the
+; block at :1322 and requires ACCOUNT_SERVER == "ICMarketsSC-Demo" -- failing at
+; :1330 with DEMO_IDENTITY_UNVERIFIED on any other broker's demo server, before
+; the NOT_DEMO gate is ever reached. Closing both switches makes the expression
+; false, so init skips that block and the executor runs against the DRY-RUN
+; gateway. That is what makes this file runnable at all.
+;
+; CONSEQUENCE, STATED PLAINLY: this preset does NOT exercise the real-send gate
+; stack. With InpExecAllowRealSend=false the gateway refuses at REAL_SEND_LOCKED
+; (:292/:297) and never reaches the magic, recovery or NOT_DEMO checks. Testing that
+; stack needs a separate profile whose only purpose is to be refused.
+;
+; STATUS OF THIS BUILD: READY-FOR-COMPILE.
+; It has never been through a compiler. Treat every line as unproven.
+; =====================================================================
+; =====================================================================
+;
+; WHAT THIS PROFILE IS. It is NOT a profile that can place a real order --
+; that claim was removed in Phase 7B because it was false. It is the demo-
+; runnable execution profile: it starts the EA, and it is the configuration
+; the Strategy Tester runs use. Every real-send gate downstream of
+; InpExecDemoOnly remains closed by design. CRealGateway::Preflight checks them in this order,
+; and the first one closed blocks everything:
+;
+;   InpExecReleaseLock=false     release lock OFF    (true enters the :1322 identity block)
+;   InpExecAllowRealSend=false   owner switch OFF    (true requires ICMarketsSC-Demo at :1330)
+;   InpExecDemoOnly=true         demo-only ON        (false = init refuses at :1298)
+;   symbol == XAUUSD             exact allow-list    (else SYMBOL_TRADE_DISABLED)
+;   InpExecMagic==20261201       EXACT magic         (else BAD_INTENT)
+;   GBE_REAL_RECOVERY_SUPPORTED  compiled constant   (false: RECOVERY_NOT_SUPPORTED)
+;
+; NOTE ON InpExecDemoOnly. Phase 7B set this to true. It is the single most
+; consequential line in this file and it is now closed, not open: the EA
+; refuses false outright at :1298, and the gateway refuses anything but a
+; demo account at :302. Both must be relaxed before a real send is possible,
+; and neither should be relaxed in the same commit as the recovery flag.
+;
+; NOTE ON THE MAGIC. 20261201 is not a preference, it is an identity. Recovery
+; adopts any broker position carrying this magic on this symbol as its own. A
+; different magic means this instance adopts another instance's trades; the
+; same magic means another instance adopts ours. Preflight refuses any value
+; other than 20261201.
+;
+; VALUE SYNTAX. Enum inputs in the .set are written as their NUMERIC value
+; (MT5 stores enums as integers). The mapping for each enum is given in a
+; comment beside the line so this file can be read without the source.
+
+InpExecMode=2
+; 0=DISABLED 1=SIGNALS_ONLY 2=AUTO
+InpExecEnabled=true
+
+InpExecDemoOnly=true
+InpExecAllowRealSend=false
+InpExecReleaseLock=false
+InpExecKillSwitch=false
+; operator may enable at any time; refused first, before every other gate
+InpExecPersistState=true
+InpExecMaxOpen=1
+InpExecTimeoutBars=12
+InpExecCloseConfirmBars=0
+; 0 = resolve to InpExecTimeoutBars (x1 symmetry), see docs/PHASE_LOG.md
+InpExecMagic=20261201
+
+InpRiskEnabled=true
+InpRiskVolumeLots=0.01
+InpRiskSlPoints=500
+InpRiskTpPoints=1000
+InpRiskMaxRiskMoney=5.0
+InpRiskMaxOpenRisk=0.0
+; 0 = the cumulative open-risk ceiling is OFF (only one position is allowed)
+InpRiskMaxPositions=1
+InpRiskMaxMarginPct=0.0
+; 0 = the margin gate is OFF
+InpRiskMaxSpreadPoints=50
+InpRiskMinRR=1.5
+InpRiskMaxDailyLossMoney=50.0
+InpRiskEntrySlippageBufferPoints=0
+InpRiskDupBars=0
+InpRiskCooldownBars=0
+
+InpDecEnabled=true
+InpDecBrokenPolicy=1
+; 1=GBE_DEC_BUY  (0=NO_SIGNAL, 1=BUY, -1=SELL)
+InpDecUnbrokenPolicy=-1
+; -1=GBE_DEC_SELL (0=NO_SIGNAL, 1=BUY, -1=SELL)
+InpDecRequireControl=0
+; 0=GBE_CTRL_IGNORED  (0=IGNORED, 1=AGREE)
+InpDecMinStoryEvents=1
+InpDecMaxCandidates=1
+InpDecCooldownBars=0
+InpDecRequireCoherence=false
+InpDecAllowedDirection=0
+; 0=GBE_DEC_ALLOW_BOTH (0=BOTH, 1=BUY_ONLY, -1=SELL_ONLY)
+
+InpTestSignal=0
+; 0=GBE_TESTSIG_OFF  (0=OFF, 1=ALTERNATE). NEVER 1 in production: it fabricates signals.
+InpTestSignalAck=false

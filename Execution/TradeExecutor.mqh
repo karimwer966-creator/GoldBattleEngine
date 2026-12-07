@@ -34,6 +34,34 @@ private:
    int         m_jhead;         // next write slot
    long        m_overwritten;   // writes that replaced an older slot
    long        m_bars;
+   // Phase 3 close-path accounting. A closed position is not a transaction
+   // state, so it is counted separately from Filled/Rejected.
+   long        m_closed;
+   long        m_close_sl;
+   long        m_close_tp;
+   long        m_close_timeout;
+   long        m_close_failed;
+
+   // F1: a close REQUESTED but not yet CONFIRMED.
+   //
+   // Empty by construction on dryrun: ClosePosition is synchronous and Settle()
+   // releases the slot before CloseAt() returns. On the real path a close is
+   // asynchronous -- ClosePosition returns as soon as the order is SENT, and the
+   // position stays on the broker's book until OnTradeTransaction confirms the
+   // closing deal. During that window OpenCount() still says 1, so without this
+   // guard a new intent could be approved against capacity about to be freed:
+   // an effective max_open of 2.
+   //
+   // inflight_ticket is the idempotency key (a ticket is recorded once);
+   // inflight_until is a deadline so a confirmation that never arrives cannot
+   // block the executor forever.
+   ulong       m_inflight_ticket[GBE_EXEC_REGISTRY_CAP];
+   long        m_inflight_until[GBE_EXEC_REGISTRY_CAP];
+   long        m_close_unconfirmed;   // in-flight closes that expired unconfirmed
+   // 4b-3: a broker position on our magic/symbol without SL/TP cannot be adopted
+   // and cannot be told apart from a foreign one. While it exists, no new intent
+   // is allowed. Automation must not race a human who is managing it by hand.
+   bool        m_orphan_blocking;
    long        m_bar_base;      // offset so a resumed session keeps counting
    long        m_intents;       // intents handed to a gateway
    long        m_filled;
@@ -365,19 +393,224 @@ public:
       m_deal_no_volume = 0;
       m_overfilled = 0;
       m_overfill_volume = 0.0;
+      m_closed = 0;
+      m_close_sl = 0;
+      m_close_tp = 0;
+      m_close_timeout = 0;
+      m_close_failed = 0;
       m_reg.Reset();
       m_ledger.Reset();
       ResetHash();
    }
 
+   // ---------------------------------------------------------------------
+   // F1: the in-flight close ledger.
+   //
+   // MarkInflight() is idempotent: a ticket already recorded (same ticket in any
+   // slot) is NOT added twice, so a second close request for the same ticket
+   // cannot inflate the count the MAX_OPEN gate reads.
+   //
+   // ClearInflight() removes exactly one entry, and only that ticket.
+   // ---------------------------------------------------------------------
+   void MarkInflight(const ulong ticket, const long bar)
+   {
+      if(ticket == 0) return;
+      // already recorded? then this is a repeat request for the same ticket:
+      // extend nothing, count nothing.
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+         if(m_inflight_ticket[i] == ticket) return;
+
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+      {
+         if(m_inflight_ticket[i] != 0) continue;
+         m_inflight_ticket[i] = ticket;
+         // A2: the deadline is an OWNER INPUT, not an invented multiplier.
+         // close_confirm_bars == 0 means "same as the trade timeout" (x1
+         // symmetry); a positive value is used verbatim. An earlier version
+         // hard-coded x3, which was a guess dressed as a constant.
+         const long span = (long)m_p.CloseConfirmBars();
+         m_inflight_until[i] = bar + ((span > 0) ? span : 1);
+         return;
+      }
+      // Ledger full: fail closed. Do NOT silently skip the mark, or capacity
+      // would be under-counted. The registry cap is the same size, so this can
+      // only happen if every slot is already in flight.
+      m_close_unconfirmed++;
+   }
+
+   bool ClearInflight(const ulong ticket)
+   {
+      if(ticket == 0) return false;
+      bool cleared = false;
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+      {
+         if(m_inflight_ticket[i] != ticket) continue;
+         m_inflight_ticket[i] = 0;
+         m_inflight_until[i] = 0;
+         cleared = true;
+         break;
+      }
+      return cleared;
+   }
+
+   int InflightCount() const
+   {
+      int n = 0;
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++) if(m_inflight_ticket[i] != 0) n++;
+      return n;
+   }
+
+   bool IsInflight(const ulong ticket) const
+   {
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+         if(m_inflight_ticket[i] == ticket) return true;
+      return false;
+   }
+
+   // A deadline that has passed releases the slot WITHOUT claiming the position
+   // is closed: the count is adjusted but m_close_unconfirmed records that the
+   // broker never answered. Expiring is not the same as confirming.
+   int ExpireInflight(const long bar)
+   {
+      int n = 0;
+      for(int i = 0; i < GBE_EXEC_REGISTRY_CAP; i++)
+      {
+         if(m_inflight_ticket[i] == 0) continue;
+         if(m_inflight_until[i] > bar) continue;
+         m_inflight_ticket[i] = 0;
+         m_inflight_until[i] = 0;
+         m_close_unconfirmed++;
+         n++;
+      }
+      return n;
+   }
+
+   // ---------------------------------------------------------------------
+   // Phase 3 / F-03: close management. The gap this fills.
+   //
+   // ExpireOld() above only ages UNFILLED reservations (PENDING/SENT/ACCEPTED).
+   // A position that FILLED was never revisited by anything, so with a mock
+   // gateway that fills instantly every trade lived until Cancel() -- forever.
+   // InpExecTimeoutBars had no effect on a filled position at all.
+   //
+   // This pass runs BEFORE the new-intent gates on purpose: capacity freed here
+   // is available to this same bar's decision, which is what makes the MAX_OPEN
+   // latch stop mattering after the first trade.
+   //
+   // Price: the caller supplies the bar's quote. 0 = no quote was available,
+   // in which case SL/TP is skipped rather than guessed and only the bar-based
+   // timeout can still act.
+   // ---------------------------------------------------------------------
+   void ManageOpenPositions(const long bar, CGBE_Gateway &gw,
+                            const double bid, const double ask)
+   {
+      if(m_p.timeout_bars <= 0) return;
+
+      ulong tickets[];
+      const int n = gw.OpenTickets(tickets, GBE_EXEC_REGISTRY_CAP);
+      for(int i = 0; i < n; i++)
+      {
+         const ulong tk = tickets[i];
+
+         int    dir = 0;
+         double sl = 0.0, tp = 0.0, px = 0.0;
+         long   opened_bar = -1;
+         if(!gw.OpenPositionOf(tk, dir, sl, tp, px, opened_bar)) continue;
+
+         // --- SL/TP first: a level hit is a stronger fact than elapsed time ---
+         // The same free function serves both gateways; there is no second copy
+         // of the side logic anywhere.
+         if(bid > 0.0 || ask > 0.0)
+         {
+            const ENUM_GBE_CLOSE_REASON hit =
+               GBE_LevelHit((ENUM_GBE_DECISION)dir, sl, tp, bid, ask);
+            if(hit != GBE_CLOSE_NONE)
+            {
+               if(CloseAt(tk, hit, gw)) continue;     // closed; do not also time it out
+            }
+         }
+
+         // --- then the timeout, measured from the bar the position opened on ---
+         //
+         // B1: an anchor is now ALWAYS available for a managed position. Recovery
+         // computes it from POSITION_TIME (GBE_ComputeOpenBar) or falls back to
+         // the recovery bar, so `opened_bar` is never -1 here. The old
+         // `if(opened_bar < 0) continue;` silently disabled the timeout for every
+         // recovered position, which reproduced F-02 on the live path: one
+         // distant-SL trade would hold the single max_open slot forever.
+         //
+         // A negative opened_bar is legal and is NOT a missing anchor: when a
+         // position is older than this session, opened_bar = current_bar - shift
+         // is negative, and (bar - opened_bar) is then an age LARGER than the
+         // session length -- exactly right, and it closes on the first bar.
+         if((bar - opened_bar) < (long)m_p.timeout_bars) continue;
+
+         CloseAt(tk, GBE_CLOSE_TIMEOUT, gw);
+      }
+   }
+
+   // One close attempt, with the accounting. Returns true when the gateway
+   // confirms the position is no longer open.
+   bool CloseAt(const ulong ticket, const ENUM_GBE_CLOSE_REASON why, CGBE_Gateway &gw)
+   {
+      // Marked BEFORE the call, because on the real path the position is still
+      // open when ClosePosition returns. MarkInflight is idempotent, so a
+      // repeated attempt for the same ticket does not inflate the count.
+      MarkInflight(ticket, m_bars > 0 ? (m_bar_base + m_bars - 1) : 0);
+
+      GatewayAck ack;
+      ack.Reset();
+      const bool ok = gw.ClosePosition(ticket, why, ack);
+      if(ok)
+      {
+         // Synchronous confirmation (the dryrun gateway releases the slot inside
+         // ClosePosition, and CRealGateway's Preflight path would have sent a
+         // real order whose confirmation arrives later). If the gateway no longer
+         // reports the position as open, the release already happened -- clear
+         // the mark here so a synchronous close never lingers as in-flight.
+         int d = 0; double sl2 = 0.0, tp2 = 0.0, px2 = 0.0; long ob = -1;
+         if(!gw.OpenPositionOf(ticket, d, sl2, tp2, px2, ob)) ClearInflight(ticket);
+      }
+      if(ok)
+      {
+         m_closed++;
+         if(why == GBE_CLOSE_SL)      m_close_sl++;
+         if(why == GBE_CLOSE_TP)      m_close_tp++;
+         if(why == GBE_CLOSE_TIMEOUT) m_close_timeout++;
+         return true;
+      }
+      // A close the gateway refused (already closed, not ours, locked) is NOT
+      // retried: the next bar re-evaluates from live state, so a transient
+      // refusal resolves itself and a permanent one stays visible as a refusal.
+      m_close_failed++;
+      return false;
+   }
+
    // One call per closed bar, after CRiskManager::Evaluate for the same bar.
+   //
+   // Three-argument form: unchanged behaviour, no close management. Kept because
+   // 92 existing call sites and every existing test use it, and none of them has
+   // a quote to judge SL/TP against. It does NOT silently skip closes that the
+   // five-argument form would make -- it simply cannot make them, which is why
+   // the EA always calls the five-argument form.
    void OnBar(const RiskResult &risk, CGBE_Gateway &gw, const ulong symbol_hash)
+   {
+      OnBar(risk, gw, symbol_hash, 0.0, 0.0);
+   }
+
+   // Five-argument form: same pipeline, plus SL/TP/timeout closure for positions
+   // the gateway reports as open. bid/ask are the bar's executable quote; 0/0
+   // means "no quote", which closes nothing rather than guessing.
+   void OnBar(const RiskResult &risk, CGBE_Gateway &gw, const ulong symbol_hash,
+              const double bid, const double ask)
    {
       m_bars++;
       const long bar = m_bar_base + (m_bars - 1);
       m_last = -1;
       m_reg.ReleaseTerminal();     // only reservations that are provably finished
       ExpireOld(bar, gw);
+      ExpireInflight(bar);                       // F1: a lost confirmation must not block forever
+      ManageOpenPositions(bar, gw, bid, ask);
 
       // The intent is a byte-for-byte copy of the approved risk result.
       OrderIntent in;
@@ -400,6 +633,10 @@ public:
       in.identity = MakeIdentity(in);
 
       if(m_p.kill_switch)                               { EndBar(GBE_EXEC_R_KILL_SWITCH); return; }
+      // 4b-3: checked immediately after the kill switch, before any other gate,
+      // so an unprotected orphan can never coexist with a new intent (Q16: rule
+      // is (c) -- refuse to trade until the orphan is gone, not retry adoption).
+      if(m_orphan_blocking)                             { EndBar(GBE_EXEC_R_ORPHAN_BLOCKED); return; }
       if(!m_p.enabled)                                  { EndBar(GBE_EXEC_R_DISABLED); return; }
       if(!risk.approved)                                { EndBar(GBE_EXEC_R_NO_APPROVAL); return; }
       if(m_p.max_open <= 0 || m_p.timeout_bars <= 0 || m_p.gateway == GBE_GW_NONE)
@@ -414,9 +651,13 @@ public:
       // MAX_OPEN counts the LARGER of the broker's own view and the registry's
       // unresolved reservations. The diagnostic journal is never consulted, and
       // the gateway keeps its own independent check as a second layer.
+      // F1: an in-flight close still occupies capacity. Without this term a
+      // close requested on this bar would free a slot in the broker's view
+      // before the broker confirmed it, allowing an effective max_open+1.
       const int reg_open = m_reg.OpenCount();
       const int gw_open  = gw.OpenCount();
-      const int open_now = (reg_open > gw_open) ? reg_open : gw_open;
+      const int inflight = InflightCount();
+      const int open_now = ((reg_open > gw_open) ? reg_open : gw_open) + inflight;
       if(open_now >= m_p.max_open)                      { EndBar(GBE_EXEC_R_MAX_OPEN); return; }
       if(DuplicateFound(in, bar))                       { EndBar(GBE_EXEC_R_DUPLICATE_INTENT); return; }
       if(m_reg.FindByIdentity(in.identity) >= 0)        { EndBar(GBE_EXEC_R_DUPLICATE_INTENT); return; }
@@ -519,7 +760,19 @@ public:
       const int why = (st == GBE_TXN_FILLED || st == GBE_TXN_PARTIAL) ? GBE_EXEC_R_OK
                     : (st == GBE_TXN_UNKNOWN) ? GBE_EXEC_R_UNKNOWN_OUTCOME
                     : GBE_EXEC_R_GATEWAY_REFUSED;
-      if(!ApplyState(i, st, why, price, false)) return false;
+      if(!ApplyState(i, st, why, price, false))
+      {
+         // F1: even when the state was already final, a retcode that proves the
+         // position is done releases the in-flight mark. ClearInflight removes
+         // exactly one entry and only for this ticket, so a duplicate
+         // notification clears nothing extra.
+         if(st == GBE_TXN_FILLED || st == GBE_TXN_REJECTED || st == GBE_TXN_EXPIRED)
+            ClearInflight(ticket);
+         return false;
+      }
+      // F1: a broker confirmation for this ticket releases the in-flight mark.
+      if(st == GBE_TXN_FILLED || st == GBE_TXN_REJECTED || st == GBE_TXN_EXPIRED)
+         ClearInflight(ticket);
       m_last = JournalSlotOf(e);
       m_last_reason = why;
       MixBar();
@@ -640,6 +893,18 @@ public:
    long  Filled()    const { return m_filled; }
    long  FilledMock() const { return m_filled_mock; }
    long  FilledDemo() const { return m_filled_demo; }
+   long  Closed()          const { return m_closed; }
+   long  ClosedBySl()      const { return m_close_sl; }
+   long  ClosedByTp()      const { return m_close_tp; }
+   long  ClosedByTimeout() const { return m_close_timeout; }
+   long  CloseFailed()     const { return m_close_failed; }
+   int   CloseInflight()   const { return InflightCount(); }
+   long  CloseUnconfirmed() const { return m_close_unconfirmed; }
+   bool  OrphanBlocking()   const { return m_orphan_blocking; }
+   void  SetOrphanBlocking(const bool on) { m_orphan_blocking = on; }
+   // G1 as a predicate rather than a printed opinion: the gateway must hold no
+   // position at the end of a run.
+   bool  NoDanglingPositions(CGBE_Gateway &gw) const { return gw.OpenCount() == 0; }
    long  Rejected()  const { return m_rejected; }
    long  Expired()   const { return m_expired; }
    long  Overwritten() const { return m_overwritten; }

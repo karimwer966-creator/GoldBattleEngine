@@ -17,7 +17,12 @@
 #define GBE_EXEC_MAX_EVIDENCE  8
 #define GBE_EXEC_JOURNAL_CAP   64     // fixed journal capacity (diagnostic ring)
 #define GBE_EXEC_LEDGER_CAP    128    // fixed idempotency ledger (protection, not diagnostic)
-#define GBE_EXEC_MAX_REASONS   23     // must stay above the highest GBE_EXEC_R_* value
+#define GBE_EXEC_MAX_REASONS   24     // must stay above the highest GBE_EXEC_R_* value
+
+// The identity a SIMULATED position carries. Deliberately distinct from any real
+// magic: reconciliation must never confuse a mock position with a broker one, and
+// InpExecMagic defaults to 0 ("not configured") for the real gateway.
+#define GBE_EXEC_MAGIC_SIM     0x47424553494DUL   // "GBESIM"
 #define GBE_EXEC_DEAL_CAP      16     // deal tickets remembered per intent (owned by the registry)
 
 // Append-only: printed in the log and asserted in tests.
@@ -67,7 +72,11 @@ enum ENUM_GBE_EXEC_REASON
    GBE_EXEC_R_PREFLIGHT_FAILED        = 19,   // platform refused the order before sending (price/stops/volume/margin)
    GBE_EXEC_R_REGISTRY_FULL           = 20,   // no authority order slot left: refused BEFORE the gateway was called
    GBE_EXEC_R_RECOVERY_NOT_SUPPORTED  = 21,   // broker state cannot be authoritatively restored after restart
-   GBE_EXEC_R_NEVER_SENT              = 22    // aged out while no order ticket ever existed: nothing to cancel, nothing at the broker
+   GBE_EXEC_R_NEVER_SENT              = 22,   // aged out while no order ticket ever existed: nothing to cancel, nothing at the broker
+   // 4b-3: a broker position on our magic/symbol has no SL/TP, so it cannot be
+   // distinguished from a foreign one and cannot be adopted. Every new intent is
+   // refused while it exists. Automation must not race a human.
+   GBE_EXEC_R_ORPHAN_BLOCKED          = 23
 };
 
 // Where one deal notification went. The EA counts a notification as "applied"
@@ -187,6 +196,10 @@ struct ExecParams
    int    gateway;         // ENUM_GBE_GATEWAY_KIND, must match the object handed in
    int    max_open;        // required
    int    timeout_bars;    // required
+   // A2: how long a REQUESTED close may stay unconfirmed before its capacity is
+   // released anyway. 0 = use timeout_bars (symmetry, x1). Never invented:
+   // a hard-coded multiplier is a guess dressed as a constant.
+   int    close_confirm_bars;
    int    dedup_bars;      // 0 = no duplicate filter
    bool   kill_switch;     // true = refuse everything, first gate
    bool   allow_real_send; // owner switch for the real gateway
@@ -199,6 +212,7 @@ struct ExecParams
       gateway = GBE_GW_NONE;
       max_open = 0;
       timeout_bars = 0;
+      close_confirm_bars = 0;
       dedup_bars = 0;
       kill_switch = false;
       allow_real_send = false;
@@ -206,11 +220,23 @@ struct ExecParams
       demo_only = true;
    }
 
+   // The effective deadline, resolved once so every reader agrees on it.
+   // Symmetry (x1) is the choice: a close that is not confirmed within one full
+   // trade-timeout window is treated the same as a trade that ran its course,
+   // so the two waits share a single meaning and a single number. x2 and x3
+   // were candidates but have no measurement behind them; a multiplier larger
+   // than x1 only delays the moment an orphan is noticed.
+   int CloseConfirmBars() const
+   {
+      return (close_confirm_bars > 0) ? close_confirm_bars : timeout_bars;
+   }
+
    bool Valid() const
    {
       if(gateway < GBE_GW_NONE || gateway > GBE_GW_REAL) return false;
       if(!(max_open >= 0))    return false;
       if(!(timeout_bars >= 0)) return false;
+      if(!(close_confirm_bars >= 0)) return false;
       if(!(dedup_bars >= 0))  return false;
       return true;
    }
@@ -249,3 +275,111 @@ bool GBE_ExecStateIsFinal(const ENUM_GBE_TXN_STATE st)
 }
 
 #endif
+
+// F-02: the SIMULATED position lifecycle. Before this existed, m_open[] in
+// CDryRunGateway was set by Send() and cleared only by Cancel(), so nothing but
+// an explicit cancel could ever free capacity and max_open=1 latched the gateway
+// shut after the first fill (1,531 approvals -> 1 intent, MAX_OPEN=1530).
+//
+// Applies to the simulated gateway only. CRealGateway::OpenCount() is derived
+// from live broker positions, so the real path never had this defect and this
+// state machine must not be mistaken for broker truth.
+//
+// P3/C2: this vocabulary lives here, not in Gateway.mqh, because Gateway.mqh
+// includes ExecTypes.mqh. A close reason used by both a gateway and a free
+// function has to sit below both of them or the include graph cycles.
+enum ENUM_GBE_SIM_STATE
+{
+   GBE_SIM_OPEN    = 0,   // sent, holding capacity
+   GBE_SIM_CLOSED  = 1,   // terminated by one of the close reasons
+   GBE_SIM_CANCELLED = 2  // terminated by Cancel(): never was a position
+};
+
+// How a simulated position ended. Every one of these releases capacity exactly
+// once and emits one [DEAL] close line.
+enum ENUM_GBE_CLOSE_REASON
+{
+   GBE_CLOSE_NONE     = 0,
+   GBE_CLOSE_SL       = 1,
+   GBE_CLOSE_TP       = 2,
+   GBE_CLOSE_TIMEOUT  = 3,
+   GBE_CLOSE_MANUAL   = 4,
+   GBE_CLOSE_RECOVERY = 5,
+   GBE_CLOSE_CANCEL   = 6    // Cancel() on a still-open simulated order
+};
+
+string GBE_CloseReasonName(const ENUM_GBE_CLOSE_REASON r)
+{
+   switch(r)
+   {
+      case GBE_CLOSE_SL:       return "CLOSED_BY_SL";
+      case GBE_CLOSE_TP:       return "CLOSED_BY_TP";
+      case GBE_CLOSE_TIMEOUT:  return "CLOSED_BY_TIMEOUT";
+      case GBE_CLOSE_MANUAL:   return "CLOSED_BY_MANUAL";
+      case GBE_CLOSE_RECOVERY: return "CLOSED_BY_RECOVERY";
+      case GBE_CLOSE_CANCEL:   return "CANCELLED";
+   }
+   return "NONE";
+}
+
+// Running account of every simulated close, so the acceptance gate "every
+// opened trade has a matching [DEAL] close" can be asserted instead of eyeballed.
+struct SimCloseTally
+{
+   long by_reason[7];   // indexed by ENUM_GBE_CLOSE_REASON
+   long closed;
+   long cancelled;
+   long opened;
+
+   void Reset()
+   {
+      ArrayInitialize(by_reason, 0);
+      closed = 0; cancelled = 0; opened = 0;
+   }
+   void Count(const ENUM_GBE_CLOSE_REASON r)
+   {
+      if(r < 0 || r > 6) return;
+      by_reason[r]++;
+      if(r == GBE_CLOSE_CANCEL) cancelled++; else closed++;
+   }
+   // G2: every opened simulated trade reached exactly one terminal state.
+   bool Balanced() const { return opened == closed + cancelled; }
+};
+
+// ---------------------------------------------------------------------------
+// P3/C2: SL/TP hit test as a FREE FUNCTION.
+//
+// It used to be CDryRunGateway::LevelHit(), which was wrong in two ways: the
+// simulated gateway is not the thing that decides when a real position closes,
+// and a member method could quietly read a stored direction while the caller
+// meant another one. Here the direction is a REQUIRED argument, so there is no
+// code path in which it can be forgotten and BUY/SELL are silently swapped.
+//
+//   BUY  : stop below the entry, target above; exits at the bid
+//   SELL : stop above the entry, target below; exits at the ask
+//
+// Returns GBE_CLOSE_NONE when the quote is unusable -- a missing price must
+// never be read as "no level hit" AND must never be read as a close.
+// ---------------------------------------------------------------------------
+ENUM_GBE_CLOSE_REASON GBE_LevelHit(const ENUM_GBE_DECISION dir,
+                                   const double sl, const double tp,
+                                   const double bid, const double ask)
+{
+   if(dir != GBE_BUY && dir != GBE_SELL) return GBE_CLOSE_NONE;
+
+   const bool is_buy = (dir == GBE_BUY);
+   const double exit_px = is_buy ? bid : ask;
+   if(!MathIsValidNumber(exit_px) || exit_px <= 0.0) return GBE_CLOSE_NONE;
+
+   if(sl > 0.0 && MathIsValidNumber(sl))
+   {
+      if(is_buy  && exit_px <= sl) return GBE_CLOSE_SL;
+      if(!is_buy && exit_px >= sl) return GBE_CLOSE_SL;
+   }
+   if(tp > 0.0 && MathIsValidNumber(tp))
+   {
+      if(is_buy  && exit_px >= tp) return GBE_CLOSE_TP;
+      if(!is_buy && exit_px <= tp) return GBE_CLOSE_TP;
+   }
+   return GBE_CLOSE_NONE;
+}

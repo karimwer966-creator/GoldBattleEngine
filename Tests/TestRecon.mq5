@@ -507,7 +507,13 @@ void TestRealGatewayGuards()
    rg.Config(true, true, true, "XAUUSD", 0);                 // magic 0 is a config error
    CHECK(rg.Preflight(d) == GBE_EXEC_R_NOT_CONFIGURED);
 
+   // Phase 6: the magic gate now demands the EXACT production magic, so the old
+   // stand-in 12345 stops at BAD_INTENT and can no longer reach the recovery gate.
+   // That assertion had to be rewritten, not merely edited: it was asserting a
+   // verdict from a configuration the gateway no longer accepts at all.
    rg.Config(true, true, true, "XAUUSD", 12345);
+   CHECK(rg.Preflight(d) == GBE_EXEC_R_BAD_INTENT);            // Q19: not the required magic
+   rg.Config(true, true, true, "XAUUSD", GBE_REQUIRED_MAGIC);
    CHECK(rg.Preflight(d) == GBE_EXEC_R_RECOVERY_NOT_SUPPORTED); // no broker-state restart recovery
 
    // Send() with the lock closed must fail before touching the terminal.
@@ -523,9 +529,16 @@ void TestRealGatewayGuards()
    CHECK(ack.reason == GBE_EXEC_R_REAL_SEND_LOCKED);
 
    CRealGateway recovery_blocked;
-   recovery_blocked.Config(true, true, true, "XAUUSD", 12345);
+   recovery_blocked.Config(true, true, true, "XAUUSD", GBE_REQUIRED_MAGIC);
    CHECK(!recovery_blocked.Send(in, ack));
    CHECK(ack.reason == GBE_EXEC_R_RECOVERY_NOT_SUPPORTED);
+
+   // And Send() must refuse a wrong magic before it ever reaches the terminal:
+   // this is the Q19 path that used to pass every gate and adopt foreign trades.
+   CRealGateway wrong_magic;
+   wrong_magic.Config(true, true, true, "XAUUSD", 12345);
+   CHECK(!wrong_magic.Send(in, ack));
+   CHECK(ack.reason == GBE_EXEC_R_BAD_INTENT);
 }
 
 // ---------------- 9. fills are classified, timeouts are honest --------------
