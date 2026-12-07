@@ -4,3 +4,8 @@
 # EventStore binaries. Written at runtime into MQL5/Files (live) or the tester
 # agent folder; they are data, not deliverables.
 *.bin
+
+# Python bytecode from Tools/*.py (decl_check.py and friends). Regenerated on
+# every run; never source.
+__pycache__/
+*.pyc
