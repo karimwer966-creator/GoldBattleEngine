@@ -63,6 +63,23 @@ public:
    // Magic the gateway stamps on its orders (0 = it has none). The active order
    // registry records it; it never decides anything by itself.
    virtual ulong  Magic()     const { return 0; }
+
+   // Tickets this gateway holds open, and where one stands. Both must live on the
+   // BASE class: the executor and the EA hold a CGBE_Gateway*, so a method that
+   // exists only on the concrete class is invisible through that pointer -- the
+   // original cause of "undeclared identifier 'OpenTickets'" and 'OpenPositionOf'.
+   // Defaults fail closed: an unknown gateway owns nothing and can manage nothing.
+   virtual int OpenTickets(ulong &out[], const int max_n) const
+   {
+      ArrayResize(out, 0);
+      return 0;
+   }
+
+   virtual bool OpenPositionOf(const ulong ticket, int &direction, double &sl,
+                               double &tp, double &price, long &bar_index) const
+   {
+      return false;                                   // fail closed: nothing to manage
+   }
 };
 
 // In-memory gateway. No terminal, no file, no clock: tickets are 1,2,3...
@@ -273,12 +290,6 @@ public:
    // Where the position stands, for the executor's close loop. Returns false if
    // the ticket is unknown to this gateway (closed, cancelled, or never ours),
    // so a caller cannot act on a position it cannot see.
-   virtual bool OpenPositionOf(const ulong ticket, int &direction, double &sl,
-                               double &tp, double &price, long &bar_index) const
-   {
-      return false;                                   // fail closed: nothing to manage
-   }
-
    // 3a/3b: everything the executor's close loop needs about a live simulated
    // position, in one call, so it never reaches into the gateway's arrays.
    virtual bool OpenPositionOf(const ulong ticket, int &direction, double &sl,
@@ -330,7 +341,9 @@ public:
    }
 
    // Tickets this gateway currently holds open, for the close loop to iterate.
-   int OpenTickets(ulong &out[], const int max_n) const
+   // Virtual: callers hold a CGBE_Gateway*, and without this the base class has no
+   // such method at all ("undeclared identifier 'OpenTickets'").
+   virtual int OpenTickets(ulong &out[], const int max_n) const
    {
       if(max_n <= 0) return 0;
       ArrayResize(out, 0);

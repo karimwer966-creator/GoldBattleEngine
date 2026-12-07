@@ -170,7 +170,7 @@ public:
       return false;
    }
 
-   int OpenTickets(ulong &out[], const int max_n) const
+   virtual int OpenTickets(ulong &out[], const int max_n) const
    {
       ArrayResize(out, 0);
       int n = 0;

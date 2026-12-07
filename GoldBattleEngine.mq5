@@ -1676,7 +1676,7 @@ int OnInit()
                      bp.sl        = restored[i].sl;
                      bp.tp        = restored[i].tp;
                      bp.volume    = 0.0;
-                     bp.magic     = GBE_EXEC_MAGIC_SIM;
+                     bp.magic     = (ulong)GBE_EXEC_MAGIC_SIM;   // macro types as long; field is ulong
                      bp.symbol    = _Symbol;
                      bp.open_bar  = restored[i].open_bar;
                      const int bn = ArraySize(bsnap);
@@ -1695,7 +1695,7 @@ int OnInit()
                for(int i = 0; i < ArraySize(restored); i++) fset[i] = restored[i].ticket;
 
                const ReconResult rec = GBE_Reconcile(
-                  g_exec_real ? (ulong)InpExecMagic : GBE_EXEC_MAGIC_SIM,
+                  g_exec_real ? (ulong)InpExecMagic : (ulong)GBE_EXEC_MAGIC_SIM,
                   _Symbol, bsnap, fset, ArraySize(fset), lb);
 
                for(int i = 0; i < ArraySize(rec.items); i++)

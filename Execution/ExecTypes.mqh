@@ -22,7 +22,10 @@
 // The identity a SIMULATED position carries. Deliberately distinct from any real
 // magic: reconciliation must never confuse a mock position with a broker one, and
 // InpExecMagic defaults to 0 ("not configured") for the real gateway.
-#define GBE_EXEC_MAGIC_SIM     0x47424553494DUL   // "GBESIM"
+// No UL suffix: MQL5 hex literals have no 'UL' form -- the compiler reads the
+// trailing U as an identifier ("'0x47424553494D' - invalid number"). The value
+// exceeds INT_MAX so MQL5 types it as long already, and every use site casts.
+#define GBE_EXEC_MAGIC_SIM     0x47424553494D     // "GBESIM"
 #define GBE_EXEC_DEAL_CAP      16     // deal tickets remembered per intent (owned by the registry)
 
 // Append-only: printed in the log and asserted in tests.
@@ -102,6 +105,10 @@ struct OrderIntent
    double            sl_price;
    double            tp_price;      // 0 = no target
    datetime          bar_time;
+   // The executor bar the intent is submitted on. The gateway stamps it on the
+   // simulated position and the close loop reads it back to measure the timeout,
+   // so this is what makes a testable 12-bar lifetime possible.
+   long              bar_index;
    ENUM_TIMEFRAMES   tf;
    int               kind;
    ulong             story_first_id;
@@ -119,6 +126,7 @@ struct OrderIntent
       sl_price = 0.0;
       tp_price = 0.0;
       bar_time = 0;
+      bar_index = -1;
       tf = PERIOD_CURRENT;
       kind = 0;
       story_first_id = 0;
