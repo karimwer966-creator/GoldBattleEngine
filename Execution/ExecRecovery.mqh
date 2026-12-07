@@ -18,6 +18,24 @@
 
 #include "ExecTypes.mqh"
 
+// Where an adopted position's bar anchor came from. Declared BEFORE the structs
+// that use it: MQL5 needs a type to exist before it appears in a default argument
+// or a cast. This enum originally sat ~100 lines below ReconItem::Reset() and
+// ReconResult::Add(), which is why the compiler reported "undeclared identifier
+// 'GBE_ANCHOR_FALLBACK'" at :93 instead of a plain syntax error.
+
+// Where an adopted position's bar anchor came from. Declared BEFORE the structs
+// that use it: MQL5 needs a type to exist before it appears in a default argument
+// or a cast. It originally sat ~40 lines below ReconItem::Reset() and
+// ReconResult::Add(), which is why the compiler reported "undeclared identifier
+// 'GBE_ANCHOR_FALLBACK'" at :93 instead of a plain syntax error.
+enum ENUM_GBE_ANCHOR_SOURCE
+{
+   GBE_ANCHOR_EXACT    = 0,
+   GBE_ANCHOR_CLAMPED  = 1,
+   GBE_ANCHOR_FALLBACK = 2
+};
+
 // One position as the broker reports it. A snapshot array of these is the only
 // view reconciliation is allowed to use.
 struct BrokerPosition
@@ -90,7 +108,7 @@ struct ReconResult
 
    void Add(const ulong ticket, const int verdict, const int dir,
             const double sl, const double tp, const double vol,
-            const long open_bar = -1, const int anchor = (int)GBE_ANCHOR_FALLBACK)
+            const long open_bar = -1, const int anchor = GBE_ANCHOR_FALLBACK)
    {
       ReconItem it;
       it.Reset();
@@ -125,12 +143,6 @@ struct ReconResult
 // also deliberately NOT "age from zero": that would close a fresh position
 // immediately.
 // ---------------------------------------------------------------------------
-enum ENUM_GBE_ANCHOR_SOURCE
-{
-   GBE_ANCHOR_EXACT    = 0,
-   GBE_ANCHOR_CLAMPED  = 1,
-   GBE_ANCHOR_FALLBACK = 2
-};
 
 string GBE_AnchorSourceName(const ENUM_GBE_ANCHOR_SOURCE src)
 {

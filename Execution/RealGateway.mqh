@@ -250,7 +250,7 @@ public:
 
    // Live positions this EA owns. The broker is the source of truth here, so the
    // loop survives a restart without any local state.
-   int OpenTickets(ulong &out[], const int max_n) const
+   virtual int OpenTickets(ulong &out[], const int max_n) const
    {
       ArrayResize(out, 0);
       if(max_n <= 0 || m_magic == 0) return 0;

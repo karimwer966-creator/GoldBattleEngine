@@ -622,6 +622,7 @@ public:
       in.sl_price = risk.sl_price;
       in.tp_price = risk.tp_price;
       in.bar_time = risk.bar_time;
+      in.bar_index = bar;                 // so the gateway can date the position
       in.tf = risk.tf;
       in.kind = risk.kind;
       in.story_first_id = risk.story_first_id;
