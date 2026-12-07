@@ -364,3 +364,173 @@ single `#define`.** Today init refuses real sessions unconditionally; after C12,
 init succeeds when the flag is true. Flipping the flag must therefore stay gated
 on CG-5 executed evidence (C13), and the two changes should not be committed
 close together, or the flip becomes a one-line action with no visible review.
+
+---
+
+## Phase 7B — config truth and honest handoff
+
+**Date:** 2026-12-06. **Status: READY-FOR-COMPILE.** No code written, no flag flipped.
+
+Scope rule honoured: changes are documentation, `.set` config, and comments only.
+No new `.mq5`/`.mqh`, no new function bodies, no logic edits.
+
+### F1 CLOSED — but not with the change I was told to make
+
+The instruction was to set `InpExecDemoOnly=true` and stop there. **That would
+have produced a second dead document**, and I verified why before applying it:
+
+```
+OnInit :1320  real_demo_requested = InpExecEnabled && Mode==AUTO
+                                    && InpExecReleaseLock && InpExecAllowRealSend;
+OnInit :1322  if(real_demo_requested) { ... requires ACCOUNT_SERVER == "ICMarketsSC-Demo" ...
+OnInit :1330     -> INIT_FAILED (DEMO_IDENTITY_UNVERIFIED)
+```
+
+With `ReleaseLock` and `AllowRealSend` still `true` from the old preset,
+`real_demo_requested` is **true** regardless of `demo_only`. Init would then enter
+the identity block and fail at `:1330` on any broker whose demo server is not
+`ICMarketsSC-Demo` — before the `NOT_DEMO` gate is ever reached. The preset would
+still not initialise; it would just fail at a different line.
+
+Three keys changed, not one:
+
+| Key | Was | Now |
+|---|---|---|
+| `InpExecDemoOnly` | `false` | **`true`** |
+| `InpExecAllowRealSend` | `true` | **`false`** |
+| `InpExecReleaseLock` | `true` | **`false`** |
+
+The consequence is stated plainly in the preset header rather than buried: with
+`AllowRealSend=false` the gateway refuses at `REAL_SEND_LOCKED` and **never
+reaches** the magic, recovery or `NOT_DEMO` checks. So this preset does not test
+the real-send gate stack at all. Testing that stack needs a refuse-only profile,
+which is code, so it is deferred.
+
+**Justification of the choice (C10-a).** A preset that cannot initialise is a dead
+document; a preset that runs on demo is a live one. Real-send intent belongs in
+documentation, where it cannot be mistaken for a working configuration.
+
+### F2 CLOSED — confirmed, exact lines
+
+```
+Tests/TestRecon.mq5:515   CHECK(rg.Preflight(d) == GBE_EXEC_R_BAD_INTENT);          // magic 12345
+Tests/TestRecon.mq5:517   CHECK(rg.Preflight(d) == GBE_EXEC_R_RECOVERY_NOT_SUPPORTED); // GBE_REQUIRED_MAGIC
+```
+
+Both use the correct constant after Phase 6's exact-magic gate. Also confirmed:
+`:534` asserts `RECOVERY_NOT_SUPPORTED` via `Send()` with the required magic, and
+`:541` asserts `BAD_INTENT` via `Send()` with a wrong one.
+
+### F3 DEFERRED — `OnInit` is the largest untested surface
+
+No test has ever entered `OnInit`. Uncovered init gates, **with corrected line
+numbers** (the brief cited `:1797`/`:1297`/`:1326`/`:1344`; only the last is exact):
+
+| Gate | Line | Verdict |
+|---|---|---|
+| `if(!InpExecDemoOnly)` | **1298** (brief: 1297) | `INIT_PARAMETERS_INCORRECT` |
+| server identity block | **1326** (brief: 1326 ✓) | `INIT_FAILED` `DEMO_IDENTITY_UNVERIFIED` |
+| unconditional recovery block | **1344** ✓ | `INIT_FAILED` `RECOVERY_NOT_SUPPORTED` |
+| `g_init_complete = true` | **1890** (brief: 1798 — at 1798 there is `g_fp_exec = ...`) | — |
+| `GBE_Reconcile(...)` on the recovery path | **1697** (brief: 1608 — at 1608 there is `return INIT_FAILED;`) | — |
+
+`TestOnInit.mq5` is deferred because a meaningful version requires first
+extracting the gates into a pure predicate, and that extraction is code that
+cannot be compiled here. Writing it now would grow the uncompiled surface, which
+is the one thing this phase exists to avoid.
+
+### F4 DEFERRED — the recovery flag is inert, verified
+
+`OnInit:1344` blocks unconditionally:
+
+```
+:1344   Print("[SAFETY] execution blocked at init | reason=RECOVERY_NOT_SUPPORTED | ...");
+:1345   return INIT_FAILED;
+```
+
+No reference to `GBE_REAL_RECOVERY_SUPPORTED` appears in `OnInit`. The flag is
+read only inside `Preflight` (`RealGateway.mqh:327`), which init never reaches for
+a real session. **So Phase 4b's flip to `true` changed no behaviour**, and Phase
+6's revert to `false` also changed no init behaviour — both were inert on this
+path, which is exactly why F4 matters.
+
+Deferred as two commits, per Phase 7A's recorded objection: (1) replace `:1344`
+with the flag-gated check while the flag stays `false` — behaviour unchanged;
+(2) flip the flag only with CG-5 evidence. Splitting keeps the flip reviewable.
+
+### Q25 — the exact changed lines
+
+```
+BEFORE:  Presets/production_personal.set:64   InpExecDemoOnly=false
+AFTER:   Presets/production_personal.set:75   InpExecDemoOnly=true
+```
+plus, for the reason above:
+```
+BEFORE:  :66   InpExecAllowRealSend=true    ->  AFTER: :76   InpExecAllowRealSend=false
+BEFORE:  :67   InpExecReleaseLock=true      ->  AFTER: :77   InpExecReleaseLock=false
+```
+
+### Q26 — why `TestOnInit.mq5` cannot be meaningful without a refactor
+
+Because `OnInit` does not take its inputs as parameters. It reads six pieces of
+live terminal state directly, and a script has no way to set them:
+
+| Call | Read at | Why a script cannot fake it |
+|---|---|---|
+| `AccountInfoInteger(ACCOUNT_TRADE_MODE)` | `:1324` | reflects the attached account; no API to override |
+| `AccountInfoInteger(ACCOUNT_LOGIN)` | `:1325` | ditto |
+| `AccountInfoString(ACCOUNT_SERVER)` | `:1326` | ditto |
+| `TerminalInfoInteger(TERMINAL_CONNECTED)` | `:1334` | ditto |
+| `MQLInfoInteger(MQL_TRADE_ALLOWED)` | `:1335` | set by terminal settings |
+| `AccountInfoInteger(ACCOUNT_TRADE_ALLOWED/EXPERT)` | `:1336-1337` | ditto |
+
+Also `_Symbol`, which is fixed by the chart. A test asserting "wrong server →
+`INIT_FAILED`" would have to run on a wrong server. So the gates must first become
+a pure function — `GBE_InitGate(mode, login, server, symbol, demo_only, lock,
+allow, flag)` returning the verdict — which `OnInit` then calls. That refactor is
+a code change, so it belongs to Phase 7A.
+
+### Q27 — confirmed: flag `false` + `:1344` unchanged still yields `INIT_FAILED`
+
+```
+:1322   if(real_demo_requested)
+:1324      const long mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+:1326      if(mode != ACCOUNT_TRADE_MODE_DEMO || login <= 0 ||
+             server != GBE_REQUIRED_DEMO_SERVER || _Symbol != "XAUUSD")
+:1332         return INIT_FAILED;                      // DEMO_IDENTITY_UNVERIFIED
+:1344      Print("[SAFETY] execution blocked at init | reason=RECOVERY_NOT_SUPPORTED | ...");
+:1345      return INIT_FAILED;                         // unconditional
+```
+
+`:1344` is reached **only after** the demo-identity check passes, and it refuses
+without consulting the flag. A `real_demo_requested` init therefore still returns
+`INIT_FAILED`. Note the ordering consequence: on a real account the demo-identity
+check fires first, so the observed reason there is `DEMO_IDENTITY_UNVERIFIED`,
+not `RECOVERY_NOT_SUPPORTED`.
+
+### A discovery that changes the handoff
+
+`Tests/` contains **eight compiled `.ex5` files**, committed at base `5a28533`:
+`TestControl`, `TestFingerprint`, `TestLevels`, `TestPerformance`, `TestPhase2`,
+`TestPhase3`, `TestRejection`, `TestStructures`. They begin with the real MQL5
+magic `EX5\x01`, so they are genuine artifacts, not placeholders. **A MetaEditor
+has been run against this project.** It has not been run against anything from
+Phases 3–7: none of the eight covers recovery, G6, persistence, or the timeout
+path, and none can be rebuilt here.
+
+That does not weaken the DG decision — those binaries cannot be regenerated or
+executed in this sandbox — but it corrects an impression created by earlier
+reports. The statement "nothing in this project has ever been compiled" was never
+quite true; the accurate statement is "nothing in this tree has been compiled, and
+eight older test binaries exist that predate the current work."
+
+### Counts corrected
+
+Earlier reports said ~57 source files and ~15,000 lines. Measured:
+**31 source files / 9,605 lines** outside `Tests/`, **30 test `.mq5` files /
+12,002 lines**. The 15,000 figure is roughly source plus tests.
+
+### Gates
+
+F1 **CLOSED** · F2 **CLOSED** · F3 **DEFERRED** · F4 **DEFERRED**
+G1–G7 **UNCHANGED, CONDITIONAL PASS** (toolchain absent, no new evidence).

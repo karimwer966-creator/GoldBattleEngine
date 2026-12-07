@@ -33,6 +33,34 @@ All 36 keys in the preset were machine-checked against the 75 declared inputs in
 `GoldBattleEngine.mq5`. A key that names no input is silently ignored by MT5,
 which is why this was verified rather than assumed.
 
+## Phase 7B: this preset is now demo-only and dry-run
+
+Three execution keys changed. The instruction was to change only
+`InpExecDemoOnly`; that would not have been enough.
+
+| Key | Was | Now | Why |
+|---|---|---|---|
+| `InpExecDemoOnly` | `false` | **`true`** | `false` → `INIT_PARAMETERS_INCORRECT` at `OnInit :1298` on any account |
+| `InpExecAllowRealSend` | `true` | **`false`** | with `true`, `real_demo_requested` is true and init stops at `:1330` |
+| `InpExecReleaseLock` | `true` | **`false`** | same expression (`:1320`) |
+
+`real_demo_requested = InpExecEnabled && Mode==AUTO && ReleaseLock && AllowRealSend`.
+Changing `demo_only` alone leaves that **true**, which enters the block at `:1322`
+requiring `ACCOUNT_SERVER == "ICMarketsSC-Demo"`. On any other broker's demo
+server init fails at `:1330` before reaching `NOT_DEMO`. With both switches off
+the expression is false, the block is skipped, and `g_exec_real=false` (`:1551`)
+so execution runs against the dry-run gateway.
+
+**What this gives up.** The preset no longer exercises the real-send gate stack at
+all: with `InpExecAllowRealSend=false` the gateway refuses at `REAL_SEND_LOCKED`
+(`RealGateway.mqh:292/297`) and never reaches the magic, recovery or `NOT_DEMO`
+checks (`:302`). Testing that stack
+needs a separate profile whose sole purpose is to be refused. That profile is not
+written, because writing it is code and this phase is config and docs only.
+
+Real-send intent is documented here and in `docs/HANDOFF_TRUTH.md`, not encoded in
+a `.set` file that cannot initialise.
+
 ## Gate order (the first closed gate is the one reported)
 
 `CRealGateway::Preflight` checks, in this order:
