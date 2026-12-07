@@ -21,11 +21,16 @@ readers will assume. Read section 6 before trusting any earlier report.
 ## 2. Counts — measured, not estimated
 
 Measured with `find`/`wc` on this tree, because the figures in earlier reports
-(~57 files, ~15,000 lines) did not match:
+(~57 files, ~15,000 lines) did not match.
+
+The source-line figure was 9,605 when first written and is 9,639 now: the 49
+compile fixes added 34 net lines. Counts in this document are re-measured, not
+carried forward, so if this number disagrees with an older report, this one is
+newer — but treat any number here as valid only for the commit it was measured on:
 
 | | |
 |---|---|
-| Source `.mqh`/`.mq5` (excluding `Tests/`) | **31 files**, **9,605 lines** |
+| Source `.mqh`/`.mq5` (excluding `Tests/`) | **31 files**, **9,639 lines** |
 | Test `.mq5` files | **30** |
 | Test source lines (incl. `TestFramework.mqh`) | **12,002 lines** |
 | Compiled `.ex5` binaries in the repo | **8** (at base commit `5a28533`) |

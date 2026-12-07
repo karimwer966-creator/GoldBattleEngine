@@ -534,3 +534,61 @@ Earlier reports said ~57 source files and ~15,000 lines. Measured:
 
 F1 **CLOSED** · F2 **CLOSED** · F3 **DEFERRED** · F4 **DEFERRED**
 G1–G7 **UNCHANGED, CONDITIONAL PASS** (toolchain absent, no new evidence).
+
+### Phase 7B — re-verification pass (2026-12-07)
+
+Phase 7B was re-issued against a brief whose stated starting state was already
+out of date. All four deliverables had been applied and merged in PR #21, and the
+compile fixes landed in PR #22. Three claims in the brief did not match the tree:
+
+| Brief said | Measured |
+|---|---|
+| `Presets/production_personal.set` has `InpExecDemoOnly=false` at line 64 | `InpExecDemoOnly=true` at **:75**; line 64 is a comment inside the magic note |
+| `docs/HANDOFF_TRUTH.md` must be created (new file) | Already exists, 9 sections, 175 lines |
+| `docs/PRESET_NOTES.md` needs an F1 section added | Already present at `:36` |
+
+No deliverable was rewritten. Re-creating files that exist would have replaced
+verified content with a fresh draft and lost the corrections recorded in them.
+What this pass did instead was the job the brief's verification rules demand:
+
+**Re-measured counts.** Source lines were **9,605** when `HANDOFF_TRUTH.md` was
+written and are **9,639** now — the 49 compile fixes added 34 net lines. Updated,
+with the reason for the drift recorded beside the figure rather than silently
+swapped. 31 source files, 30 test `.mq5`, 12,002 test lines: unchanged.
+
+**Citation audit — all 22 line references re-resolved against source.** Every one
+now points at what the docs claim:
+
+```
+EA:1298  if(!InpExecDemoOnly)                          -> INIT_PARAMETERS_INCORRECT
+EA:1320  real_demo_requested = ...
+EA:1322  if(real_demo_requested)
+EA:1324  AccountInfoInteger(ACCOUNT_TRADE_MODE)
+EA:1325  AccountInfoInteger(ACCOUNT_LOGIN)
+EA:1326  AccountInfoString(ACCOUNT_SERVER)
+EA:1330  reason=DEMO_IDENTITY_UNVERIFIED
+EA:1332  return INIT_FAILED;
+EA:1334  TerminalInfoInteger(TERMINAL_CONNECTED)
+EA:1335  MQLInfoInteger(MQL_TRADE_ALLOWED)
+EA:1336  AccountInfoInteger(ACCOUNT_TRADE_ALLOWED)
+EA:1337  AccountInfoInteger(ACCOUNT_TRADE_EXPERT)
+EA:1344  reason=RECOVERY_NOT_SUPPORTED   (unconditional)
+EA:1345  return INIT_FAILED;
+EA:1551  g_exec_real = ...
+EA:1697  GBE_Reconcile(
+EA:1890  g_init_complete = true
+RG:52    #define GBE_REAL_RECOVERY_SUPPORTED false
+RG:292   return REAL_SEND_LOCKED
+RG:297   return REAL_SEND_LOCKED
+RG:302   return NOT_DEMO
+RG:327   if(!GBE_REAL_RECOVERY_SUPPORTED)
+```
+
+Every citation resolves. No gate status changed: **G1–G7 remain CONDITIONAL**,
+F1/F2 CLOSED, F3/F4 DEFERRED. No code touched, no flag flipped, no compilation
+attempted, in line with the phase's scope rule.
+
+**Note for whoever issues the next brief.** The brief's opening section described
+a repository state five commits behind reality. That is worth fixing at the source:
+a phase that instructs a destructive re-do of merged work will, in the hands of a
+less careful session, succeed in doing it.
